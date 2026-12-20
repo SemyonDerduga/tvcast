@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the TV receiver APK with the plain Android SDK tools (no Gradle, nothing downloaded).
+# Build the TV receiver APK with the plain Android SDK tools and the NDK (no Gradle, nothing downloaded).
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
@@ -20,6 +20,13 @@ javac --release 8 -nowarn -cp "$JAR" \
 "$BT/d8" --min-api 27 --lib "$JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
 
 (cd "$OUT" && zip -q -j unsigned.apk classes.dex)
+
+# The phone-as-a-mouse device (uinput needs ioctl, so a few lines of C). The TV is 32-bit ARM.
+NDK="$(ls -d "$SDK"/ndk/* | sort -V | tail -1)"
+CC="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/armv7a-linux-androideabi27-clang | head -1)"
+mkdir -p "$OUT/lib/armeabi-v7a"
+"$CC" -shared -fPIC -O2 -Wall -o "$OUT/lib/armeabi-v7a/libvmouse.so" jni/vmouse.c
+(cd "$OUT" && zip -q unsigned.apk lib/armeabi-v7a/libvmouse.so)
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android \
   --key-pass pass:android --ks-key-alias androiddebugkey --out tvcast-receiver.apk "$OUT/aligned.apk"

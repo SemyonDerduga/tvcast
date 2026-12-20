@@ -259,6 +259,33 @@ public final class MainActivity extends Activity {
 
         root.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
 
+        // Remote row: the phone as the TV's mouse (works with or without casting).
+        LinearLayout rem = new LinearLayout(this);
+        rem.setGravity(Gravity.CENTER_VERTICAL);
+        rem.setBackground(round(CARD, dp(22)));
+        rem.setPadding((int) dp(18), (int) dp(14), (int) dp(18), (int) dp(14));
+        LinearLayout remt = new LinearLayout(this);
+        remt.setOrientation(LinearLayout.VERTICAL);
+        TextView r1 = text(16, Color.WHITE, true);
+        r1.setText("Использовать как пульт");
+        TextView r2 = text(13, MUTED, false);
+        r2.setText("Телефон — мышка для телевизора");
+        remt.addView(r1);
+        remt.addView(r2);
+        rem.addView(remt, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView chev = text(22, MUTED, false);
+        chev.setText("›");
+        rem.addView(chev);
+        rem.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            Intent i = new Intent(this, RemoteActivity.class);
+            if (tvHost != null) i.putExtra("host", tvHost);
+            startActivity(i);
+        });
+        LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(-1, -2);
+        rl.bottomMargin = (int) dp(10);
+        root.addView(rem, rl);
+
         // Sound row
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);

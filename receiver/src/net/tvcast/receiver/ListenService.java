@@ -21,6 +21,7 @@ public class ListenService extends Service {
                 .build();
         startForeground(1, n);
         Receiver.get(this).start();
+        RemoteServer.get().start();
     }
 
     @Override

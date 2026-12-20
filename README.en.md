@@ -143,6 +143,18 @@ Install [`tvcast-phone.apk`](https://github.com/SemyonDerduga/tvcast/releases/la
 3. Choose **Повтор экрана** (mirror) or **Отдельный дисплей** (separate display). The first time, macOS asks you to pick "Extend" in its Screen Mirroring menu; it remembers from then on.
 4. Click the active mode again to stop.
 
+### The phone as a remote mouse
+
+In the phone app tap **Использовать как пульт** (Use as remote). No Bluetooth pairing, no setup: the phone finds the TV on the same Wi‑Fi and the TV shows its ordinary system pointer, as with a USB mouse.
+
+- **Point and turn.** Aim the phone at the TV and turn it; the pointer follows your hand (gyroscope, works at any grip angle, stays put while your hand is still).
+- **Tap anywhere to click.** The gyroscope pauses while a finger is down, so the tap itself does not knock the pointer off target.
+- **Slide one finger** for trackpad motion, two fingers to scroll, two-finger tap for right click, hold then slide to drag.
+- **Buttons:** Back, Home, play/pause, volume. The phone's own volume keys change the TV's volume.
+- A speed slider, and pointing can be turned off to use the trackpad only.
+
+It controls the TV itself (its apps, menus and players), with or without a cast running: the picture uses port 7878, the remote its own port 7879. During a Mac cast the pointer moves on the TV, not on the Mac; controlling the Mac from the phone is not there yet.
+
 **Icon hidden behind the notch?** Open the app from Applications and a window with the same controls appears.
 
 `tvcast-cli` is the same engine without the UI, and prints a live per-stage latency breakdown:
@@ -191,17 +203,18 @@ No Gradle, no Xcode project, no dependencies:
 
 ```bash
 ./mac/build.sh        # Xcode Command Line Tools → mac/build/Экран на ТВ.app + tvcast-cli
-./receiver/build.sh   # Android SDK (build-tools 34, platform 34) + JDK → receiver/tvcast-receiver.apk
+./receiver/build.sh   # Android SDK (build-tools 34, platform 34) + NDK + JDK → receiver/tvcast-receiver.apk
 ./phone/build.sh      # same, plus ffmpeg for the icon → phone/tvcast-phone.apk
 ```
 
 `mac/build.sh` signs with the first "Apple Development" identity it finds, so macOS keeps the Screen Recording permission across rebuilds. Set `TVCAST_SIGN_IDENTITY` to choose one; `-` gives an ad-hoc signature.
 
-The wire protocol is documented at the top of [`Receiver.java`](receiver/src/net/tvcast/receiver/Receiver.java).
+The wire protocol is documented at the top of [`Receiver.java`](receiver/src/net/tvcast/receiver/Receiver.java); the remote's (port 7879, fixed 6-byte messages) at the top of [`RemoteServer.java`](receiver/src/net/tvcast/receiver/RemoteServer.java).
 
 ## Limitations
 
-- **Home network only.** No encryption and no pairing: any device on your LAN can connect to the TV. Never expose port 7878 to the internet.
+- **Home network only.** No encryption and no pairing: any device on your LAN can connect to the TV. That includes the remote: anyone on the LAN can move the pointer. Never expose ports 7878 and 7879 to the internet.
+- **The remote mouse depends on the TV firmware.** The pointer is a virtual device made through `/dev/uinput`. The tested TV leaves it open to apps, so no root or adb is needed, reboots included. Where it is closed, the phone says the TV cannot show a pointer. Gyro sensitivity was tuned on an emulator; adjust it with the slider on a real phone.
 - **Mac: Apple Silicon and macOS 14+ only.** The second-display mode uses the undocumented `CGVirtualDisplay` API, which a macOS update could break.
 - **Sound from the Mac needs BlackHole.**
 - **Tested on one set of devices:** MacBook Pro M1 Max, Hi 50USY151X TV (Yandex TV, Android 9), and an Android emulator for the phone. Other TV decoders may behave differently; please [open an issue](https://github.com/SemyonDerduga/tvcast/issues) with your TV model.
