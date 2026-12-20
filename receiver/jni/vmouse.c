@@ -16,10 +16,11 @@ static int emit(int fd, int type, int code, int value) {
     return write(fd, &ev, sizeof ev) == sizeof ev ? 0 : -1;
 }
 
-// Keys beyond the buttons: Back, Home, volume and play/pause. No letters, so Android
+// Keys beyond the buttons: Back, Home, volume, play/pause and the D-pad. No letters, so Android
 // never sees a keyboard appear (that would reconfigure the running app).
 static const int KEYS[] = { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, KEY_BACK, KEY_HOMEPAGE,
-    KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_PLAYPAUSE };
+    KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_PLAYPAUSE,
+    KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_SELECT };
 
 static int vm_open(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
@@ -73,5 +74,26 @@ JNIEXPORT jint JNICALL Java_net_tvcast_receiver_VirtualMouse_report(JNIEnv *e, j
     if (key) r |= emit(fd, EV_KEY, key, down);
     r |= emit(fd, EV_SYN, SYN_REPORT, 0);
     return r;
+}
+
+// Scroll as if the pointer stood (dx, dy) further in, then put it back, in ONE write: the input
+// reader then takes both reports in the same batch and the pointer is never drawn at the inner spot.
+JNIEXPORT jint JNICALL Java_net_tvcast_receiver_VirtualMouse_scrollAt(JNIEnv *e, jclass c, jint fd,
+        jint dx, jint dy, jint wheel, jint hwheel) {
+    struct input_event ev[8];
+    int n = 0;
+    memset(ev, 0, sizeof ev);
+#define PUT(t, k, v) do { ev[n].type = (t); ev[n].code = (k); ev[n].value = (v); n++; } while (0)
+    if (dx) PUT(EV_REL, REL_X, dx);
+    if (dy) PUT(EV_REL, REL_Y, dy);
+    if (wheel) PUT(EV_REL, REL_WHEEL, wheel);
+    if (hwheel) PUT(EV_REL, REL_HWHEEL, hwheel);
+    PUT(EV_SYN, SYN_REPORT, 0);
+    if (dx) PUT(EV_REL, REL_X, -dx * 3);
+    if (dy) PUT(EV_REL, REL_Y, -dy * 3);
+    PUT(EV_SYN, SYN_REPORT, 0);
+#undef PUT
+    ssize_t want = n * (ssize_t) sizeof ev[0];
+    return write(fd, ev, want) == want ? 0 : -1;
 }
 #endif

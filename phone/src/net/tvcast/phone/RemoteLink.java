@@ -18,7 +18,8 @@ import java.util.ArrayDeque;
 final class RemoteLink {
     static final int PORT = 7879;
     static final int BTN_LEFT = 0x110, BTN_RIGHT = 0x111, KEY_BACK = 158, KEY_HOMEPAGE = 172,
-            KEY_VOLUMEUP = 115, KEY_VOLUMEDOWN = 114, KEY_PLAYPAUSE = 164;
+            KEY_VOLUMEUP = 115, KEY_VOLUMEDOWN = 114, KEY_PLAYPAUSE = 164,
+            KEY_UP = 103, KEY_DOWN = 108, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_SELECT = 353;
 
     interface Listener { void onState(int state); }
     static final int CONNECTING = 0, READY = 1, UNSUPPORTED = 2, OFFLINE = 3;

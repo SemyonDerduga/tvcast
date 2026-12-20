@@ -47,6 +47,12 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     private final float[] gravity = { 0, 0, 9.81f };
     private boolean gyroOn;
     private long gyroPausedUntil;
+    /** True after the pointer moved (gyro or trackpad), false after an arrow: decides what OK does. */
+    private boolean pointerMode = true;
+    // Gyro motion sent in the last ~100 ms, to take back the jolt of a finger landing on the glass.
+    private final float[] histX = new float[64], histY = new float[64];
+    private final long[] histT = new long[64];
+    private int histN;
     private long lastGyroNs;
 
     private TextView title, status;
@@ -139,7 +145,11 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         float sx2 = shape(yaw), sy2 = shape(pitch);
         if (sx2 == 0 && sy2 == 0) return;
         float g = gain();
-        link.move(-sx2 * g * dt, -sy2 * g * dt);
+        float mx = -sx2 * g * dt, my = -sy2 * g * dt;
+        link.move(mx, my);
+        int i = histN++ % histX.length;
+        histX[i] = mx; histY[i] = my; histT[i] = SystemClock.uptimeMillis();
+        if (Math.abs(mx) + Math.abs(my) > 0.5f) pointerMode = true;
     }
 
     /** No drift when the hand is still; small turns are slow and precise, quick swings fly. */
@@ -153,6 +163,15 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     }
 
     @Override public void onAccuracyChanged(Sensor s, int a) { }
+
+    /** Sends back the gyro motion of the last 90 ms: the hand twitches just before a tap lands. */
+    private void undoJolt() {
+        if (link == null) return;
+        long now = SystemClock.uptimeMillis();
+        float ux = 0, uy = 0;
+        for (int k = 0; k < histX.length; k++) if (histT[k] != 0 && now - histT[k] <= 90) { ux += histX[k]; uy += histY[k]; histT[k] = 0; }
+        if (Math.abs(ux) + Math.abs(uy) >= 1) link.move(-ux, -uy);
+    }
 
     // ---------------------------------------------------------------- keys
 
@@ -361,25 +380,46 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     }
 
     /**
-     * The big touch surface. Tap = click. One finger slides = trackpad. Two fingers = scroll.
-     * Press and hold, then slide = drag (left button held). While a finger is down the
-     * gyroscope rests, so the jolt of tapping never knocks the pointer off its target.
+     * The big touch surface. In the middle, a ring of arrows with OK, like a TV remote's D-pad:
+     * tap an arrow to step, hold it to repeat. OK clicks where the pointer is if the pointer was
+     * moved last, and presses the TV's OK if the arrows were used last (as on LG remotes).
+     * Anywhere, a slide is a trackpad (even one that starts on an arrow), two fingers scroll, a
+     * two-finger tap is a right click, and a tap outside the ring clicks. Press and hold outside
+     * the ring, then slide, to drag. While a finger is down the gyroscope rests, and the little
+     * jolt just before the finger landed is taken back, so a tap never knocks the pointer away.
      */
     final class Pad extends View {
+        static final int FREE = 0, OK = 1, UP = 2, RIGHT = 3, DOWN = 4, LEFT = 5;
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint hint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
         private final RectF r = new RectF();
-        private boolean live, down, moved, dragging, twoFinger;
+        private boolean live, down, moved, dragging, twoFinger, repeating;
+        private int zone = FREE;
         private float lx, ly, sx, sy, scrollAcc;
         private long downAt;
         private float ripple = 0, rx, ry;
-        private ValueAnimator rippleAnim;
+        private float zonePress = 0;
+        private ValueAnimator rippleAnim, pressAnim;
         private final Runnable hold = () -> {
-            if (down && !moved && !twoFinger && link != null) {
+            if (!down || moved || twoFinger || link == null) return;
+            if (zone == FREE) {
                 dragging = true;
                 link.key(RemoteLink.BTN_LEFT, true);
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 invalidate();
+            } else if (zone != OK) {
+                repeating = true;
+                this.repeat.run();
+            }
+        };
+        private final Runnable repeat = new Runnable() {
+            @Override public void run() {
+                if (!down || moved || !repeating || link == null) return;
+                link.click(keyOf(zone));
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                postDelayed(this, 110);
             }
         };
 
@@ -388,29 +428,66 @@ public final class RemoteActivity extends Activity implements SensorEventListene
             hint.setColor(0x80FFFFFF);
             hint.setTextAlign(Paint.Align.CENTER);
             hint.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL));
+            label.setTextAlign(Paint.Align.CENTER);
+            label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         }
 
         boolean touching() { return down; }
 
         void setLive(boolean l) { if (live != l) { live = l; invalidate(); } }
 
+        private float ringR() { return Math.min(getWidth() * 0.36f, getHeight() * 0.3f); }
+        private float okR() { return ringR() * 0.38f; }
+        private float cx() { return getWidth() / 2f; }
+        private float cy() { return getHeight() * 0.46f; }
+
+        private int zoneAt(float x, float y) {
+            float dx = x - cx(), dy = y - cy(), d = (float) Math.hypot(dx, dy);
+            if (d > ringR()) return FREE;
+            if (d < okR()) return OK;
+            if (Math.abs(dx) > Math.abs(dy)) return dx > 0 ? RIGHT : LEFT;
+            return dy > 0 ? DOWN : UP;
+        }
+
+        private int keyOf(int z) {
+            return z == UP ? RemoteLink.KEY_UP : z == DOWN ? RemoteLink.KEY_DOWN : z == LEFT ? RemoteLink.KEY_LEFT
+                    : z == RIGHT ? RemoteLink.KEY_RIGHT : RemoteLink.KEY_SELECT;
+        }
+
+        private void animatePress(float to) {
+            if (pressAnim != null) pressAnim.cancel();
+            pressAnim = ValueAnimator.ofFloat(zonePress, to);
+            pressAnim.setDuration(to > 0 ? 90 : 260);
+            pressAnim.addUpdateListener(a -> { zonePress = (float) a.getAnimatedValue(); invalidate(); });
+            pressAnim.start();
+        }
+
         @Override public boolean onTouchEvent(MotionEvent e) {
-            float slop = dp(8);
+            // Generous: a thumb tapping a hand-held phone rolls a few millimetres.
+            float slop = dp(14);
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    down = true; moved = false; dragging = false; twoFinger = false;
+                    down = true; moved = false; dragging = false; twoFinger = false; repeating = false;
                     lx = sx = e.getX(); ly = sy = e.getY(); downAt = SystemClock.uptimeMillis(); scrollAcc = 0;
-                    postDelayed(hold, 420);
+                    zone = zoneAt(sx, sy);
+                    undoJolt();
+                    if (zone != FREE) { animatePress(1f); performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); }
+                    postDelayed(hold, zone == FREE ? 500 : 380);
                     invalidate();
                     return true;
                 case MotionEvent.ACTION_POINTER_DOWN:
                     twoFinger = true;
                     removeCallbacks(hold);
+                    if (zone != FREE) { zone = FREE; animatePress(0f); }
                     lx = avgX(e); ly = avgY(e);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     float x = twoFinger ? avgX(e) : e.getX(), y = twoFinger ? avgY(e) : e.getY();
-                    if (!moved && Math.hypot(e.getX() - sx, e.getY() - sy) > slop) { moved = true; removeCallbacks(hold); }
+                    if (!moved && !repeating && Math.hypot(e.getX() - sx, e.getY() - sy) > slop) {
+                        moved = true;
+                        removeCallbacks(hold);
+                        if (zone != FREE) animatePress(0f);
+                    }
                     float ddx = x - lx, ddy = y - ly;
                     lx = x; ly = y;
                     if (!moved || link == null) return true;
@@ -421,22 +498,37 @@ public final class RemoteActivity extends Activity implements SensorEventListene
                         if (n != 0) { link.scroll(n, 0); scrollAcc -= n; }
                     } else {
                         float k = 2.2f * (1 + Math.min((float) Math.hypot(ddx, ddy) / dp(10), 2f));
-                        link.move(ddx * k / getResources().getDisplayMetrics().density, ddy * k / getResources().getDisplayMetrics().density);
+                        float d = getResources().getDisplayMetrics().density;
+                        link.move(ddx * k / d, ddy * k / d);
+                        pointerMode = true;
                     }
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
                     removeCallbacks(hold);
-                    boolean tap = !moved && !dragging && e.getActionMasked() == MotionEvent.ACTION_UP
-                            && SystemClock.uptimeMillis() - downAt < 420;
+                    removeCallbacks(repeat);
+                    boolean tap = !moved && !dragging && !repeating && e.getActionMasked() == MotionEvent.ACTION_UP
+                            && SystemClock.uptimeMillis() - downAt < 600;
                     if (dragging && link != null) link.key(RemoteLink.BTN_LEFT, false);
                     if (tap && link != null) {
-                        link.click(twoFinger ? RemoteLink.BTN_RIGHT : RemoteLink.BTN_LEFT);
+                        if (twoFinger) {
+                            link.click(RemoteLink.BTN_RIGHT);
+                        } else if (zone == FREE) {
+                            link.click(RemoteLink.BTN_LEFT);
+                            showRipple(e.getX(), e.getY());
+                        } else if (zone == OK) {
+                            // LG style: click where the pointer is, unless the arrows were used last.
+                            link.click(pointerMode ? RemoteLink.BTN_LEFT : RemoteLink.KEY_SELECT);
+                        } else {
+                            link.click(keyOf(zone));
+                            pointerMode = false;
+                        }
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                        showRipple(e.getX(), e.getY());
                     }
-                    down = false; dragging = false;
+                    if (repeating) pointerMode = false;
+                    if (zone != FREE) animatePress(0f);
+                    down = false; dragging = false; repeating = false;
                     gyroPausedUntil = SystemClock.uptimeMillis() + 160;
                     invalidate();
                     return true;
@@ -462,7 +554,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
             float w = getWidth(), h = getHeight();
             r.set(0, 0, w, h);
             p.setStyle(Paint.Style.FILL);
-            p.setColor(down ? 0xFF1B1B24 : CARD);
+            p.setColor(down && zone == FREE ? 0xFF1B1B24 : CARD);
             c.drawRoundRect(r, dp(28), dp(28), p);
             if (dragging) {
                 p.setStyle(Paint.Style.STROKE);
@@ -475,13 +567,51 @@ public final class RemoteActivity extends Activity implements SensorEventListene
                 p.setColor(Color.argb((int) (90 * (1 - ripple)), 0x6D, 0x4A, 0xFF));
                 c.drawCircle(rx, ry, dp(26) + dp(70) * ripple, p);
             }
-            hint.setTextSize(dp(15));
+
+            // D-pad ring
+            float ccx = cx(), ccy = cy(), R = ringR(), ok = okR();
+            p.setColor(0x12FFFFFF);
+            c.drawCircle(ccx, ccy, R, p);
+            if (zone != FREE && zonePress > 0) {
+                p.setColor(Color.argb((int) (70 * zonePress), 0x6D, 0x4A, 0xFF));
+                if (zone == OK) c.drawCircle(ccx, ccy, ok, p);
+                else {
+                    float start = zone == RIGHT ? -45 : zone == DOWN ? 45 : zone == LEFT ? 135 : 225;
+                    r.set(ccx - R, ccy - R, ccx + R, ccy + R);
+                    c.drawArc(r, start, 90, true, p);
+                }
+            }
+            p.setColor(zone == OK && zonePress > 0 ? 0xFF2A2440 : 0xFF23232D);
+            c.drawCircle(ccx, ccy, ok * (1 - 0.06f * (zone == OK ? zonePress : 0)), p);
+            label.setTextSize(ok * 0.42f);
+            label.setColor(Color.WHITE);
+            c.drawText("OK", ccx, ccy + ok * 0.15f, label);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            p.setStrokeWidth(dp(2.6f));
+            float a = (R + ok) / 2, s = R * 0.09f;
+            for (int z = UP; z <= LEFT; z++) {
+                float ang = (float) Math.toRadians((z - UP) * 90 - 90);
+                float ax = ccx + a * (float) Math.cos(ang), ay = ccy + a * (float) Math.sin(ang);
+                float ux = (float) Math.cos(ang), uy = (float) Math.sin(ang);   // points outward
+                float vx = -uy, vy = ux;                                         // across
+                p.setColor(zone == z && zonePress > 0 ? Color.WHITE : 0xB3FFFFFF);
+                path.reset();
+                path.moveTo(ax - ux * s * 0.5f + vx * s, ay - uy * s * 0.5f + vy * s);
+                path.lineTo(ax + ux * s * 0.5f, ay + uy * s * 0.5f);
+                path.lineTo(ax - ux * s * 0.5f - vx * s, ay - uy * s * 0.5f - vy * s);
+                c.drawPath(path, p);
+            }
+            p.setStyle(Paint.Style.FILL);
+
+            hint.setTextSize(dp(13));
             hint.setColor(live ? 0x80FFFFFF : 0x40FFFFFF);
-            String[] lines = gyroOn
-                    ? new String[] { "Наведите телефон на телевизор", "и поворачивайте — курсор следует", "", "Нажатие — клик · удержание — перетащить", "двумя пальцами — прокрутка" }
-                    : new String[] { "Водите пальцем, как по тачпаду", "", "Нажатие — клик · удержание — перетащить", "двумя пальцами — прокрутка" };
-            float lh = dp(22), y0 = h / 2 - (lines.length - 1) * lh / 2 + dp(5);
-            for (int i = 0; i < lines.length; i++) c.drawText(lines[i], w / 2, y0 + i * lh, hint);
+            String l1 = gyroOn ? "Наводите телефоном или водите пальцем" : "Водите пальцем, как по тачпаду";
+            String l2 = "Нажатие — клик · двумя пальцами — прокрутка";
+            float by = Math.max(ccy + R + dp(34), h - dp(46));
+            c.drawText(l1, w / 2, by, hint);
+            c.drawText(l2, w / 2, by + dp(20), hint);
         }
     }
 }
