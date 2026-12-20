@@ -1,0 +1,191 @@
+<div align="center">
+
+<img src="docs/screenshots/tv-banner.png" width="320" alt="tvcast">
+
+# tvcast
+
+**Cast your Mac or Android phone to any Android TV with about 27 ms of latency. No Apple TV, no subscription, no cloud.**
+
+[![Release](https://img.shields.io/github/v/release/SemyonDerduga/tvcast?color=0a66f2)](https://github.com/SemyonDerduga/tvcast/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-black?logo=apple)
+![Android TV 8.1+](https://img.shields.io/badge/TV-Android%208.1%2B-3ddc84?logo=android&logoColor=white)
+![Android 10+](https://img.shields.io/badge/phone-Android%2010%2B-3ddc84?logo=android&logoColor=white)
+
+[**Download**](#install) · [Results](#results) · [How it works](#how-it-works) · [Русский](README.md)
+
+<img src="docs/screenshots/tv-idle.png" width="760" alt="TV waiting for a cast">
+
+</div>
+
+---
+
+## What it is
+
+Three small, free apps that turn an ordinary Android TV into a wireless display:
+
+| Device | App | What it does |
+|---|---|---|
+| 📺 TV (Android TV, Yandex TV, any Android 8.1+) | **Трансляция** (Cast) | Receives picture and sound; comes to the front by itself when a sender connects |
+| 💻 Mac (Apple Silicon, macOS 14+) | **Экран на ТВ** (Screen on TV) | Menu bar app: mirror, or use the TV as a second display; sound on the TV |
+| 📱 Android phone (Android 10+) | **На телевизор** (To TV) | One "Show" button, a Quick Settings tile, game and video sound on the TV |
+
+Everything runs directly over your home network: no accounts, servers, ads or telemetry. The build pulls in no third-party libraries. The UI is in Russian.
+
+## Why, when AirPlay and Chromecast exist
+
+- **No Apple TV needed.** AirPlay from a Mac targets Apple TV and AirPlay-licensed TVs only. This works with the TV you already have.
+- **Latency good enough to work.** The pointer, typing and scrolling trail the Mac by about 27 ms plus the TV's own picture processing.
+- **The TV as a real second display**, not just a mirror. macOS treats it as a monitor, and the app remembers where you placed it.
+- **Sound and volume.** Sound goes to the TV. The Mac's volume keys control the TV's volume, and the TV shows its volume bar.
+- **No blocky artifacts.** A lot of work went into removing the light and dark "squares" that wireless casting usually shows on dark scenes and around the pointer.
+- **Free and open.** MIT licensed.
+
+## Screenshots
+
+<table>
+<tr>
+<td align="center" width="40%"><img src="docs/screenshots/mac-panel.png" width="300" alt="Mac app"><br><sub><b>Mac:</b> mode, sound, low-bandwidth mode</sub></td>
+<td align="center" width="25%"><img src="docs/screenshots/phone.png" width="200" alt="Phone app"><br><sub><b>Phone:</b> one button</sub></td>
+</tr>
+<tr>
+<td align="center" colspan="2"><img src="docs/screenshots/tv-idle.png" width="620" alt="TV"><br><sub><b>TV:</b> idle screen. When a cast starts the app comes forward, and when it ends the TV returns to what it was showing</sub></td>
+</tr>
+</table>
+
+## Results
+
+### Latency
+
+Method: Mac → TV over the home network, full-screen animation at 60 fps. Every frame carries its capture timestamp, and the TV reports when its decoder released it. The two clocks are aligned using the ping with the shortest round trip.
+
+| Stage | Time |
+|---|---|
+| Screen capture (ScreenCaptureKit) | ≈ 0–2 ms |
+| Hardware H.264 encode on the Mac | **13.8 ms** |
+| Network and queue (Wi-Fi, RTT 3–4 ms) | 3–5 ms |
+| TV hardware decoder | **12.3 ms** |
+| **Total, capture on the Mac → decoded frame on the TV** | **≈ 27 ms** (26–29 ms) at 56–57 fps |
+
+| Scenario | Latency |
+|---|---|
+| Full-screen animation, 60 fps | **26–29 ms** |
+| Everyday work: pointer, typing, small changes | **20–24 ms** (encode 5–7 ms) |
+| The project's first working version, for comparison | ≈ 53 ms |
+
+**Not included:** the TV's own picture processing (panel, enhancers, motion smoothing), which ranges from a few to tens of milliseconds depending on the model. Use the TV's **Game** picture mode to cut most of it. We have not done a camera-based glass-to-glass measurement, so we make no numeric comparison with AirPlay.
+
+<sub>Test setup: MacBook Pro M1 Max (macOS 26) on Wi-Fi 5, Hi 50USY151X TV (Yandex TV, Android 9, MStar), Mac screen 1648×1072, on AC power (see GPU warm-up below). Latency from the phone has not been measured yet.</sub>
+
+### Picture quality
+
+- **H.264 Constrained High, 1080p, 60 fps, up to 40 Mbit/s.** Bits are spent only where the picture changes; a still screen costs almost nothing.
+- **A quality floor (MaxQP 25).** No block is ever coded coarsely, which removes the typical light and dark squares on dark scenes and around a moving pointer.
+- **Still screens sharpen.** When the picture stops changing, the last frame (often coded in a hurry, mid-motion) is re-sent a few times, each pass fixing what the previous one missed. Text turns crisp within a fraction of a second.
+- **Correct colours.** BT.709 conversion on the GPU, as in broadcast video.
+- **Low-bandwidth mode:** 720p instead of 1080p for weak Wi-Fi.
+
+## Install
+
+> All files are in the [latest release](https://github.com/SemyonDerduga/tvcast/releases/latest).
+
+### 1. TV
+
+Download [`tvcast-tv.apk`](https://github.com/SemyonDerduga/tvcast/releases/latest/download/tvcast-tv.apk) and install it from a USB stick with the TV's file manager, or with ADB:
+
+```bash
+adb connect <tv-ip>:5555
+adb install tvcast-tv.apk
+```
+
+Open **Трансляция** once. From then on it starts with the TV and listens in the background.
+
+### 2. Mac
+
+1. Download [`tvcast-mac.zip`](https://github.com/SemyonDerduga/tvcast/releases/latest/download/tvcast-mac.zip), unzip it and move **Экран на ТВ** to Applications.
+2. The app is not notarized, so macOS blocks it on first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or run:
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Экран на ТВ.app"
+   ```
+3. Allow **Screen Recording** when macOS asks.
+4. **Sound on the TV** (optional): install the free [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) driver (`brew install blackhole-2ch`). Without it the picture works and sound stays on the Mac.
+
+### 3. Phone
+
+Install [`tvcast-phone.apk`](https://github.com/SemyonDerduga/tvcast/releases/latest/download/tvcast-phone.apk), tap **Показать** (Show) and confirm the system screen-sharing prompt. For one-tap casting, add the **На телевизор** tile to Quick Settings.
+
+## Usage
+
+1. Put the Mac and the TV on the same network. The TV is found automatically over Bonjour/mDNS.
+2. Click the 📺 icon in the menu bar, or just open the app to get a window.
+3. Choose **Повтор экрана** (mirror) or **Отдельный дисплей** (separate display). The first time, macOS asks you to pick "Extend" in its Screen Mirroring menu; it remembers from then on.
+4. Click the active mode again to stop.
+
+**Icon hidden behind the notch?** Open the app from Applications and a window with the same controls appears.
+
+`tvcast-cli` is the same engine without the UI, and prints a live per-stage latency breakdown:
+
+```bash
+tvcast-cli [--extend] [--hevc] [--no-audio] [--fps 30|60] [--mbps N] [--host IP]
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Mac["💻 Mac"]
+        SCK["ScreenCaptureKit<br/>screen + audio"] --> GPU["GPU scale<br/>BT.709"]
+        GPU --> VT["VideoToolbox H.264<br/>low-latency, CAVLC,<br/>no B-frames"]
+    end
+    subgraph Phone["📱 Phone"]
+        MP["MediaProjection +<br/>audio capture"] --> MC["MediaCodec H.264"]
+    end
+    VT -- "TCP :7878" --> RX
+    MC -- "TCP :7878" --> RX
+    subgraph TV["📺 TV"]
+        RX["Receiver"] --> DEC["Hardware decoder<br/>→ Surface"]
+        RX --> AT["Low-latency AudioTrack"]
+        DEC -.-> N["Nudge: empty frame<br/>pushes the real one out"]
+    end
+```
+
+One TCP stream: no RTP, no WebRTC, no "just in case" buffers. The TV advertises `_tvcast._tcp`.
+
+### Latency tricks
+
+1. **Nudge.** TV decoders release a picture only when they see the start of the next one. Right behind every real frame, the receiver injects a ~12-byte P-frame with every macroblock skipped (an exact copy). The decoder releases the real frame immediately, saving one whole frame (≈16 ms at 60 fps) at no cost to the sender. It needs CAVLC, which is why the Mac encodes with it.
+2. **GPU warm-up on AC power.** Between short bursts of work, macOS drops the media engine into a low-power state. While casting, one GPU core is kept gently busy (~0% CPU). On an M1 Max, a 1080p frame encodes in 5.2 ms instead of 7.8 ms (13.8 instead of 15.6 ms under animation). It stays off on battery.
+3. **Low-latency encoder settings.** Low-latency rate control, no frame reordering, `MaxFrameDelayCount = 0`, a key frame every 10 s or when the TV asks.
+4. **Drop, don't queue.** If the network is behind, a new frame is dropped instead of queued, so a Wi-Fi hiccup can't snowball into seconds of lag.
+5. **Decode straight to the Surface.** No frame copies on the TV.
+
+### Tried and disabled: the sharp layer
+
+Still areas were sent as exact pixels and only motion went as video. Text was pixel-perfect and pointer latency dropped to ~17–23 ms. But TVs process video and overlaid graphics through different pipelines (brightness, contrast, noise reduction), and cell edges showed up as light and dark squares. Quality wins, so it is off by default. To experiment: `defaults write net.tvcast.mac tvcast.tiles -bool true`.
+
+## Building
+
+No Gradle, no Xcode project, no dependencies:
+
+```bash
+./mac/build.sh        # Xcode Command Line Tools → mac/build/Экран на ТВ.app + tvcast-cli
+./receiver/build.sh   # Android SDK (build-tools 34, platform 34) + JDK → receiver/tvcast-receiver.apk
+./phone/build.sh      # same, plus ffmpeg for the icon → phone/tvcast-phone.apk
+```
+
+`mac/build.sh` signs with the first "Apple Development" identity it finds, so macOS keeps the Screen Recording permission across rebuilds. Set `TVCAST_SIGN_IDENTITY` to choose one; `-` gives an ad-hoc signature.
+
+The wire protocol is documented at the top of [`Receiver.java`](receiver/src/net/tvcast/receiver/Receiver.java).
+
+## Limitations
+
+- **Home network only.** No encryption and no pairing: any device on your LAN can connect to the TV. Never expose port 7878 to the internet.
+- **Mac: Apple Silicon and macOS 14+ only.** The second-display mode uses the undocumented `CGVirtualDisplay` API, which a macOS update could break.
+- **Sound from the Mac needs BlackHole.**
+- **Tested on one set of devices:** MacBook Pro M1 Max, Hi 50USY151X TV (Yandex TV, Android 9), and an Android emulator for the phone. Other TV decoders may behave differently; please [open an issue](https://github.com/SemyonDerduga/tvcast/issues) with your TV model.
+- **Not AirPlay.** It is a custom protocol; the TV does not appear in macOS's AirPlay menu.
+- **DRM.** macOS may show protected video (Netflix, Apple TV+ and similar) as black in any screen capture.
+
+## License
+
+[MIT](LICENSE).

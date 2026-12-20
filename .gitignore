@@ -1,0 +1,11 @@
+# Build output
+build/
+*.apk
+*.idsig
+*.class
+*.dex
+
+# Local leftovers
+backup/
+phone/qr-download.png
+.DS_Store
