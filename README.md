@@ -147,18 +147,18 @@ tvcast-cli --fps 30 --mbps 20 --no-audio --host 192.168.1.50
 
 ```mermaid
 flowchart LR
-    subgraph Mac["💻 Мак"]
+    subgraph Mac["Мак"]
         SCK["ScreenCaptureKit<br/>экран + звук"] --> GPU["GPU: масштаб<br/>и цвет BT.709"]
         GPU --> VT["VideoToolbox H.264<br/>low-latency, CAVLC,<br/>без B-кадров"]
         BH["BlackHole<br/>громкость Мака"]
     end
-    subgraph Phone["📱 Телефон"]
+    subgraph Phone["Телефон"]
         MP["MediaProjection +<br/>захват звука"] --> MC["MediaCodec H.264"]
     end
     VT -- "TCP :7878<br/>кадры + PCM" --> RX
     MC -- "TCP :7878" --> RX
     BH -. "громкость" .-> RX
-    subgraph TV["📺 Телевизор"]
+    subgraph TV["Телевизор"]
         RX["Приёмник"] --> DEC["Аппаратный декодер<br/>→ сразу в Surface"]
         RX --> AT["AudioTrack<br/>low-latency"]
         DEC -.-> N["Nudge: пустой кадр<br/>выталкивает готовый"]

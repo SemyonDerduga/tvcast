@@ -133,16 +133,16 @@ tvcast-cli [--extend] [--hevc] [--no-audio] [--fps 30|60] [--mbps N] [--host IP]
 
 ```mermaid
 flowchart LR
-    subgraph Mac["💻 Mac"]
+    subgraph Mac["Mac"]
         SCK["ScreenCaptureKit<br/>screen + audio"] --> GPU["GPU scale<br/>BT.709"]
         GPU --> VT["VideoToolbox H.264<br/>low-latency, CAVLC,<br/>no B-frames"]
     end
-    subgraph Phone["📱 Phone"]
+    subgraph Phone["Phone"]
         MP["MediaProjection +<br/>audio capture"] --> MC["MediaCodec H.264"]
     end
     VT -- "TCP :7878" --> RX
     MC -- "TCP :7878" --> RX
-    subgraph TV["📺 TV"]
+    subgraph TV["TV"]
         RX["Receiver"] --> DEC["Hardware decoder<br/>→ Surface"]
         RX --> AT["Low-latency AudioTrack"]
         DEC -.-> N["Nudge: empty frame<br/>pushes the real one out"]
