@@ -12,7 +12,7 @@
 ![Android TV 8.1+](https://img.shields.io/badge/TV-Android%208.1%2B-3ddc84?logo=android&logoColor=white)
 ![Android 10+](https://img.shields.io/badge/phone-Android%2010%2B-3ddc84?logo=android&logoColor=white)
 
-[**Download**](#install) · [Results](#results) · [How it works](#how-it-works) · [Русский](README.md)
+[**Download**](#install) · [vs AirPlay](#tvcast-vs-airplay-chromecast-and-paid-alternatives) · [Results](#results) · [How it works](#how-it-works) · [Русский](README.md)
 
 <img src="docs/screenshots/tv-idle.png" width="760" alt="TV waiting for a cast">
 
@@ -40,6 +40,28 @@ Everything runs directly over your home network: no accounts, servers, ads or te
 - **Sound and volume.** Sound goes to the TV. The Mac's volume keys control the TV's volume, and the TV shows its volume bar.
 - **No blocky artifacts.** A lot of work went into removing the light and dark "squares" that wireless casting usually shows on dark scenes and around the pointer.
 - **Free and open.** MIT licensed.
+
+## tvcast vs AirPlay, Chromecast and paid alternatives
+
+<div align="center">
+<img src="docs/latency-comparison.svg" width="860" alt="Latency: tvcast 26–29 ms to decoded frame, AirPlay 100–200 ms, Duet 108 ms, Air Display 131 ms, Chromecast 260 ms, Miracast 400 ms">
+</div>
+
+<sub>The chart labels are in Russian: «до готового кадра» = to decoded frame (our measurement), «полный путь, оценка» = full path, estimate.</sub>
+
+|  | **tvcast** | AirPlay | Chromecast | Duet Display | Luna Display |
+|---|---|---|---|---|---|
+| **Price** | **free, forever** | Apple TV 4K, $129–299 | Google TV Streamer, $149.99 | $19.99 + $5.99/mo | $89.99 dongle |
+| **Claimed** | ~27 ms, and we show how | no figure published | no figure published | "zero lag" | 16–32 ms |
+| **Measured** | **26–29 ms** to decoded frame | 100–200 ms | ~260 ms | 95–108 ms | 11–22 ms |
+| **Mac screen on an ordinary TV** | ✅ any Android TV | Apple TV or AirPlay TV only | via Chrome only | ❌ tablet/PC only | ❌ iPad/Mac only |
+| **TV as a second display** | ✅ | ✅ via Apple TV | ❌ | ❌ not a TV | ❌ not a TV |
+| **Android phone → TV** | ✅ | ❌ | ✅ | ❌ | ❌ |
+| **Open source** | ✅ MIT | ❌ | ❌ | ❌ | ❌ |
+
+**In short:** 2–4× faster than AirPlay, roughly 10× faster than Chromecast and Miracast, with no box to buy. Only Luna Display matches our latency, and it is an $89.99 dongle that shows on an iPad, not a TV.
+
+**Being honest about the numbers.** Other figures are mostly camera-measured glass to glass, while our 27 ms ends at the decoded frame on the TV. Adding refresh and the TV's own processing in Game mode, we estimate our full path at ≈ 45–55 ms, still 2–4× below AirPlay. Where we lose: no encryption (home network only), and macOS may show protected video as black. All sources, methods and caveats are in the [detailed comparison](docs/COMPARISON.md) (in Russian).
 
 ## Screenshots
 
@@ -73,7 +95,7 @@ Method: Mac → TV over the home network, full-screen animation at 60 fps. Every
 | Everyday work: pointer, typing, small changes | **20–24 ms** (encode 5–7 ms) |
 | The project's first working version, for comparison | ≈ 53 ms |
 
-**Not included:** the TV's own picture processing (panel, enhancers, motion smoothing), which ranges from a few to tens of milliseconds depending on the model. Use the TV's **Game** picture mode to cut most of it. We have not done a camera-based glass-to-glass measurement, so we make no numeric comparison with AirPlay.
+**Not included:** the TV's own picture processing (panel, enhancers, motion smoothing), which ranges from a few to tens of milliseconds depending on the model. Use the TV's **Game** picture mode to cut most of it. We have not done a camera-based glass-to-glass measurement, so with that processing we estimate the full path at ≈ 45–55 ms (see the comparison below).
 
 <sub>Test setup: MacBook Pro M1 Max (macOS 26) on Wi-Fi 5, Hi 50USY151X TV (Yandex TV, Android 9, MStar), Mac screen 1648×1072, on AC power (see GPU warm-up below). Latency from the phone has not been measured yet.</sub>
 

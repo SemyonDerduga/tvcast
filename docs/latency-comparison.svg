@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="562" viewBox="0 0 960 562" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" role="img" aria-label="Задержка беспроводного экрана: tvcast против аналогов">
+<rect width="960" height="562" rx="16" fill="#ffffff"/>
+<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#84b9f3"/><rect width="2.5" height="6" fill="#257de0"/></pattern></defs>
+<text x="28" y="42" font-size="22" font-weight="700" fill="#191919">Задержка беспроводного экрана, мс</text>
+<text x="28" y="66" font-size="14" fill="#666666">Меньше — лучше. Светлая часть полосы — разброс замеров. Источники: docs/COMPARISON.md</text>
+<line x1="300.0" y1="84" x2="300.0" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="300.0" y="512" font-size="12" fill="#666666" text-anchor="middle">0</text>
+<line x1="373.8" y1="84" x2="373.8" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="373.8" y="512" font-size="12" fill="#666666" text-anchor="middle">50</text>
+<line x1="447.5" y1="84" x2="447.5" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="447.5" y="512" font-size="12" fill="#666666" text-anchor="middle">100</text>
+<line x1="521.2" y1="84" x2="521.2" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="521.2" y="512" font-size="12" fill="#666666" text-anchor="middle">150</text>
+<line x1="595.0" y1="84" x2="595.0" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="595.0" y="512" font-size="12" fill="#666666" text-anchor="middle">200</text>
+<line x1="668.8" y1="84" x2="668.8" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="668.8" y="512" font-size="12" fill="#666666" text-anchor="middle">250</text>
+<line x1="742.5" y1="84" x2="742.5" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="742.5" y="512" font-size="12" fill="#666666" text-anchor="middle">300</text>
+<line x1="816.2" y1="84" x2="816.2" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="816.2" y="512" font-size="12" fill="#666666" text-anchor="middle">350</text>
+<line x1="890.0" y1="84" x2="890.0" y2="492" stroke="#e6e6e6" stroke-width="1"/>
+<text x="890.0" y="512" font-size="12" fill="#666666" text-anchor="middle">400</text>
+<text x="286" y="114" font-size="15" font-weight="500" fill="#191919" text-anchor="end">Luna Display → iPad</text>
+<text x="286" y="131" font-size="11.5" fill="#666666" text-anchor="end">Wi-Fi, замер производителя, 2018</text>
+<rect x="300" y="106" width="32.4" height="18" rx="4" fill="#8a8a8a"/>
+<text x="340.4" y="120" font-size="14" font-weight="500" fill="#191919">22</text>
+<text x="286" y="164" font-size="15" font-weight="700" fill="#191919" text-anchor="end">tvcast → телевизор</text>
+<text x="286" y="181" font-size="11.5" fill="#666666" text-anchor="end">до готового кадра, наш замер</text>
+<rect x="300" y="156" width="42.8" height="18" rx="4" fill="#84b9f3"/>
+<rect x="300" y="156" width="38.4" height="18" rx="4" fill="#257de0"/>
+<text x="350.8" y="170" font-size="14" font-weight="700" fill="#191919">26–29</text>
+<text x="286" y="214" font-size="15" font-weight="700" fill="#191919" text-anchor="end">tvcast → телевизор</text>
+<text x="286" y="231" font-size="11.5" fill="#666666" text-anchor="end">полный путь, оценка с режимом «Игра»</text>
+<rect x="300" y="206" width="81.1" height="18" rx="4" fill="#84b9f3"/>
+<rect x="300" y="206" width="66.4" height="18" rx="4" fill="url(#hatch)"/>
+<text x="389.1" y="220" font-size="14" font-weight="700" fill="#191919">≈ 45–55</text>
+<text x="286" y="264" font-size="15" font-weight="500" fill="#191919" text-anchor="end">AirPlay → Apple TV</text>
+<text x="286" y="281" font-size="11.5" fill="#666666" text-anchor="end">замеры камерой и обзоры</text>
+<rect x="300" y="256" width="295.0" height="18" rx="4" fill="#cfcfcf"/>
+<rect x="300" y="256" width="147.5" height="18" rx="4" fill="#8a8a8a"/>
+<text x="603.0" y="270" font-size="14" font-weight="500" fill="#191919">100–200</text>
+<text x="286" y="314" font-size="15" font-weight="500" fill="#191919" text-anchor="end">Duet Display</text>
+<text x="286" y="331" font-size="11.5" fill="#666666" text-anchor="end">Wi-Fi, замер Astropad, 2018</text>
+<rect x="300" y="306" width="159.3" height="18" rx="4" fill="#8a8a8a"/>
+<text x="467.3" y="320" font-size="14" font-weight="500" fill="#191919">108</text>
+<text x="286" y="364" font-size="15" font-weight="500" fill="#191919" text-anchor="end">Air Display 3</text>
+<text x="286" y="381" font-size="11.5" fill="#666666" text-anchor="end">Wi-Fi, замер Astropad, 2018</text>
+<rect x="300" y="356" width="193.2" height="18" rx="4" fill="#8a8a8a"/>
+<text x="501.2" y="370" font-size="14" font-weight="500" fill="#191919">131</text>
+<text x="286" y="414" font-size="15" font-weight="500" fill="#191919" text-anchor="end">Chromecast</text>
+<text x="286" y="431" font-size="11.5" fill="#666666" text-anchor="end">замер камерой, 2014</text>
+<rect x="300" y="406" width="383.5" height="18" rx="4" fill="#8a8a8a"/>
+<text x="691.5" y="420" font-size="14" font-weight="500" fill="#191919">260</text>
+<text x="286" y="464" font-size="15" font-weight="500" fill="#191919" text-anchor="end">Miracast</text>
+<text x="286" y="481" font-size="11.5" fill="#666666" text-anchor="end">MobiSys 2015, базовая система</text>
+<rect x="300" y="456" width="590.0" height="18" rx="4" fill="#8a8a8a"/>
+<text x="898.0" y="470" font-size="14" font-weight="500" fill="#191919">400</text>
+<line x1="300" y1="84" x2="300" y2="492" stroke="#666666" stroke-width="1"/>
+<text x="28" y="544" font-size="11.5" fill="#666666">Замеры разными методами и в разные годы, это ориентир, а не тест на одном стенде. tvcast «до кадра» не включает обработку в самом ТВ.</text>
+</svg>
