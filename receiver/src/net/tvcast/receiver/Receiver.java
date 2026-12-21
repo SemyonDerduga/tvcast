@@ -149,6 +149,7 @@ final class Receiver {
     private volatile OutputStream outStream;
     private DataInputStream inStream;
     private boolean needKey = true;
+    private long lastRecover;
     private volatile boolean firstFrame;
     private long lastKeyRequest;
     /** Frames handed to the decoder and not yet out, by capture time (decode order = output order). */
@@ -404,7 +405,11 @@ final class Receiver {
         MediaCodec c = decoder;
         int flags = b[0];
         boolean key = (flags & 1) != 0;
-        if (c == null) { needKey = true; return; }
+        if (c == null) {
+            needKey = true;
+            if (csd != null) recoverDecoder("no decoder");
+            if ((c = decoder) == null) return;
+        }
         // Never let a queue build up: if more data is already waiting behind this frame, this frame
         // is stale. Skip to the next key frame (and ask the Mac for one right away).
         int waiting = 0;
@@ -436,9 +441,25 @@ final class Receiver {
                     c.queueInputBuffer(zi, 0, z.length, pts + 1, 0);
                 }
             }
+        } catch (IllegalStateException e) {
+            // The decoder is in the error state: on this TV the single hardware decoder is taken
+            // away when another app (a player left running in the background) grabs it. It never
+            // comes back by itself, so build a new one and resync on a key frame.
+            recoverDecoder("decoder lost: " + e);
         } catch (Exception e) {
             Log.w(TAG, "queue", e);
         }
+    }
+
+    private void recoverDecoder(String why) {
+        long now = System.currentTimeMillis();
+        if (now - lastRecover < 1000) return;
+        lastRecover = now;
+        Log.w(TAG, "restarting decoder (" + why + ")");
+        releaseDecoder();
+        needKey = true;
+        startDecoder();
+        requestKey();
     }
 
     private void drain(MediaCodec c) {
