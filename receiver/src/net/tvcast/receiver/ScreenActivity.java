@@ -24,6 +24,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -47,7 +48,7 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
     private View dot;
     private Ambient ambient;
     private Glyph glyph;
-    private View center, pill;
+    private View center, pill, qr;
     private TextView title, hint;
 
     // Apple-like curves: a fast start that settles softly, and a gentle in-out for loops.
@@ -93,11 +94,11 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
 
     /** First appearance: the mark, then the words, rise into place one after another. */
     private void entrance() {
-        View[] parts = {glyph, title, hint, pill};
+        View[] parts = {glyph, title, hint, pill, qr};
         for (int i = 0; i < parts.length; i++) {
             View v = parts[i];
             v.setAlpha(0f);
-            v.setTranslationY(dp(i == 3 ? 16 : 26));
+            v.setTranslationY(dp(i >= 3 ? 16 : 26));
             if (i == 0) { v.setScaleX(0.86f); v.setScaleY(0.86f); }
             v.animate().alpha(1f).translationY(0).scaleX(1f).scaleY(1f)
                     .setStartDelay(120 + i * 70L).setDuration(i == 0 ? 900 : 700).setInterpolator(OUT).withLayer().start();
@@ -197,7 +198,65 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
         FrameLayout.LayoutParams pl = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         pl.bottomMargin = (int) dp(40);
         idle.addView(pill, pl);
+
+        qr = buildQr();
+        FrameLayout.LayoutParams ql = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        ql.rightMargin = (int) dp(48);
+        idle.addView(qr, ql);
         return idle;
+    }
+
+    /**
+     * The phone app's download link (releases/latest/download/tvcast-phone.apk on GitHub) as a QR
+     * code: one hex number per row, made with macOS's CIQRCodeGenerator.
+     */
+    private static final int QR_SIZE = 37;
+    private static final String[] QR = {
+            "1fc837a87f", "105b059f41", "174e52c65d", "175a187e5d", "1745e3e55d", "1054fcc741",
+            "1fd555557f", "1a3a100", "1f7d697eaa", "d1033b50e", "8cf00cfad", "188655f3ba",
+            "2661d4fdd", "1c3defe1e6", "ee4f10a77", "d05a3c7b9", "d596a5edd", "1b1432e126",
+            "4f04c2f7", "d2a55b4c1", "197a080fdf", "151def2522", "370f54b97", "90984d7f1",
+            "59485edf", "16001fa58e", "16f729c613", "13aa6383c1", "15ce3a5bf4", "11df2b10",
+            "1fdcf85f5b", "104da5c513", "17556a7ffd", "175817e7df", "175720492b", "105253c3a1",
+            "1fda0e5ca7",
+    };
+
+    private View buildQr() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        // Whole pixels per module, and the quiet border of four modules the standard asks for.
+        int cell = Math.max(2, Math.round(dp(4))), side = (QR_SIZE + 8) * cell;
+        Bitmap b = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(b);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(Color.WHITE);
+        c.drawRoundRect(0, 0, side, side, dp(14), dp(14), p);
+        p.setAntiAlias(false);
+        p.setColor(0xFF06060A);
+        for (int y = 0; y < QR_SIZE; y++) {
+            long row = Long.parseLong(QR[y], 16);
+            for (int x = 0; x < QR_SIZE; x++) {
+                if ((row >> (QR_SIZE - 1 - x) & 1) == 0) continue;
+                int l = (x + 4) * cell, t = (y + 4) * cell;
+                c.drawRect(l, t, l + cell, t + cell, p);
+            }
+        }
+        ImageView code = new ImageView(this);
+        code.setImageBitmap(b);
+        code.setContentDescription("QR-код: скачать приложение для Android");
+        box.addView(code, new LinearLayout.LayoutParams(side, side));
+        TextView label = text(15, 0xCCFFFFFF, "sans-serif-medium");
+        label.setText("Приложение для Android");
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.topMargin = (int) dp(14);
+        box.addView(label, lp);
+        TextView sub = text(13, 0x99FFFFFF, "sans-serif");
+        sub.setText("Наведите камеру телефона");
+        lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.topMargin = (int) dp(6);
+        box.addView(sub, lp);
+        return box;
     }
 
     private View buildToast() {
