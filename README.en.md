@@ -122,13 +122,16 @@ adb install tvcast-tv.apk
 
 Open **Трансляция** once. From then on it starts with the TV and listens in the background.
 
-For the phone remote, optionally grant two permissions over ADB. Without them the remote still works, but edge scrolling and one-click tiles are off:
+For the phone remote, optionally grant these permissions over ADB. Without them the remote still works, but as a plain mouse: no frame under the pointer, no first-click opening on the home screen, no edge scrolling:
 
 ```bash
 adb shell pm grant net.tvcast.receiver android.permission.DUMP
 adb shell pm grant net.tvcast.receiver android.permission.PACKAGE_USAGE_STATS
 adb shell appops set net.tvcast.receiver GET_USAGE_STATS allow
+adb shell appops set net.tvcast.receiver SYSTEM_ALERT_WINDOW allow
 ```
+
+The last one draws the frame that jumps straight to whatever is under the pointer. Without it the TV's own selection runs after the pointer, one item at a time.
 
 ### 2. Mac
 
@@ -157,10 +160,11 @@ In the phone app tap **Использовать как пульт** (Use as remo
 
 - **Point and turn.** Aim the phone at the TV and turn it; the pointer follows your hand (gyroscope, works at any grip angle, stays put while your hand is still).
 - **Arrows and OK, like a TV remote.** A ring of arrows in the middle: tap to step, hold to repeat. OK behaves as on LG remotes: it clicks at the pointer if the pointer moved last, and is a plain OK after the arrows.
-- **Tap outside the ring to click.** The gyroscope pauses while a finger is down, and the hand's twitch just before the tap is taken back.
+- **Tap outside the ring to click.** The gyroscope freezes for the length of a short tap, and the hand's twitch just before it is taken back.
 - **Slide one finger** for trackpad motion (even starting on an arrow), two fingers to scroll, two-finger tap for right click, hold then slide to drag.
 - **Edge scrolling, like LG.** Rest the pointer on the left or right edge and the row under it slides slowly that way, faster the longer you stay; top and bottom scroll the page.
-- **One-click tiles.** Some apps (the Yandex TV home screen) only focus a tile on the first mouse click; the remote notices and presses OK for you.
+- **A frame under the pointer, like LG.** Point at a tile or button and the frame jumps to it at once. The first click opens it, even if you hit the caption or the gap beside it. For a distant tile the TV first has to bring its own selection there, which takes up to a second or so. The arrows continue from the TV's own selection. Apps that draw everything themselves (YouTube, Zona, web pages) get a plain pointer without the frame.
+- **Hold and turn the phone to drag:** the list follows the pointer. Just holding is a long press.
 - **Buttons:** Back, Home, play/pause, volume. The phone's own volume keys change the TV's volume.
 - A speed slider, and pointing can be turned off to use the trackpad only.
 
@@ -225,7 +229,7 @@ The wire protocol is documented at the top of [`Receiver.java`](receiver/src/net
 ## Limitations
 
 - **Home network only.** No encryption and no pairing: any device on your LAN can connect to the TV. That includes the remote: anyone on the LAN can move the pointer. Never expose ports 7878 and 7879 to the internet.
-- **The remote mouse depends on the TV firmware.** The pointer is a virtual device made through `/dev/uinput`. The tested TV leaves it open to apps, so no root or adb is needed, reboots included. Edge scrolling and one-click tiles need the two permissions from Install: Android does not tell apps where the pointer is or what has focus, so the remote reads the system's own diagnostics. Where it is closed, the phone says the TV cannot show a pointer. Gyro sensitivity was tuned on an emulator; adjust it with the slider on a real phone.
+- **The remote mouse depends on the TV firmware.** The pointer is a virtual device made through `/dev/uinput`. The tested TV leaves it open to apps, so no root or adb is needed, reboots included. The frame, first-click opening and edge scrolling need the permissions from Install: Android does not tell apps where the pointer is or what has focus, so the remote reads the system's own diagnostics. Where it is closed, the phone says the TV cannot show a pointer. Gyro sensitivity was tuned on an emulator; adjust it with the slider on a real phone.
 - **Mac: Apple Silicon and macOS 14+ only.** The second-display mode uses the undocumented `CGVirtualDisplay` API, which a macOS update could break.
 - **Sound from the Mac needs BlackHole.**
 - **Tested on one set of devices:** MacBook Pro M1 Max, Hi 50USY151X TV (Yandex TV, Android 9), and an Android emulator for the phone. Other TV decoders may behave differently; please [open an issue](https://github.com/SemyonDerduga/tvcast/issues) with your TV model.
