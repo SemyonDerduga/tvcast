@@ -4,23 +4,26 @@ import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let args = CommandLine.arguments
-let session = Session()
+var settings = StreamSettings()
 var mode = Session.Mode.mirror
 var i = 1
 while i < args.count {
     func next() -> String { i += 1; return i < args.count ? args[i] : "" }
     switch args[i] {
     case "--extend": mode = .extend
-    case "--hevc": session.settings.hevc = true
-    case "--no-audio": session.settings.audio = false
-    case "--fps": session.settings.fps = Int(next()) ?? 60
-    case "--mbps": session.settings.mbps = Double(next()) ?? 12
+    case "--hevc": settings.hevc = true
+    case "--tiles": settings.tiles = true
+    case "--no-audio": settings.audio = false
+    case "--fps": settings.fps = Int(next()) ?? 60
+    case "--mbps": settings.mbps = Double(next()) ?? 12
     case "--host": UserDefaults.standard.set(next(), forKey: "tvcast.lastHost")
     default: print("tvcast-cli [--extend] [--hevc] [--no-audio] [--fps N] [--mbps N] [--host IP]"); exit(0)
     }
     i += 1
 }
 
+let session = Session()     // after the arguments: it reads the saved host
+session.settings = settings
 SoundRouting.recoverIfNeeded()
 session.onState = { s in
     print("\nсостояние: \(s)")

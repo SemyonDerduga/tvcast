@@ -15,13 +15,18 @@
 //   9       STATS (TV->Mac) frames u32, Σ capture→screen µs, Σ decode µs, max capture→screen µs
 //   10      KEY_REQUEST (TV->Mac)
 //   12      HELLO (Mac->TV) UTF-8 name of this Mac
+//           a zero byte at its end marks an automatic reconnection, which may neither push another
+//           sender aside nor wake the TV
 //   13      TAKEN (TV->Mac) another device took over the screen: stop, do not reconnect
+//           (with a byte 1: the TV has been turned off)
+//   20      HIDDEN (TV->Mac) the picture is not on screen: send none until the next KEY_REQUEST
 //   14      TV_VOLUME (TV->Mac) f32 0...1, muted u8: the TV's own volume, on connect and on change
 //   15      SET_TV_VOLUME (Mac->TV) f32 0...1, muted u8: set the TV's own volume
 //   16      TILES_CONFIG  w u16, h u16: size of the sharp layer (see Tiler)
 //   17      TILES         capture wall clock u64 (µs), count u16, per rect x, y, w, h u16, length u32, zlib(BGRA)
 //   18      CLEAR         wall clock u64 of the video frame that shows motion there, count u16, rects x, y, w, h u16
 //   19      TILE_STATS (TV->Mac) count u32, Σ capture→drawn µs u64, max µs u64
+import AppKit
 import AudioToolbox
 import CoreAudio
 import CoreMedia
@@ -38,7 +43,9 @@ let tvcastPort: UInt16 = 7878
 
 /// Wall clock (µs since 1970) of a host-time instant, as both the video and the sharp layer stamp
 /// it: one fixed offset, so a CLEAR names exactly the video frame it belongs to.
-private let wallOffset = Date().timeIntervalSince1970 - CACurrentMediaTime()
+private var wallOffset = Date().timeIntervalSince1970 - CACurrentMediaTime()
+/// Host time stands still while the Mac sleeps, so the offset is taken anew for every connection.
+func resetWallClock() { wallOffset = Date().timeIntervalSince1970 - CACurrentMediaTime() }
 func wallMicros(_ hostSeconds: Double) -> UInt64 { UInt64((hostSeconds + wallOffset) * 1e6) }
 
 struct StreamSettings {
@@ -66,22 +73,25 @@ enum TVDiscovery {
         let sem = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var found: TVInfo?
+        var resolving: [NWConnection] = []
         let browser = NWBrowser(for: .bonjour(type: "_tvcast._tcp", domain: nil), using: .tcp)
         browser.browseResultsChangedHandler = { results, _ in
             for r in results {
                 guard case let .service(name, _, _, _) = r.endpoint else { continue }
-                let params = NWParameters.tcp
+                // UDP: resolves the address without sending anything. A TCP connection would count as a
+                // new sender on the TV: it would wake up and drop whoever is casting right now.
+                let params = NWParameters.udp
                 (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
                 let conn = NWConnection(to: r.endpoint, using: params)
-                conn.stateUpdateHandler = { st in
-                    if case .ready = st, case let .hostPort(host, _)? = conn.currentPath?.remoteEndpoint {
+                lock.lock(); resolving.append(conn); lock.unlock()
+                conn.stateUpdateHandler = { [weak conn] st in
+                    if case .ready = st, let conn, case let .hostPort(host, _)? = conn.currentPath?.remoteEndpoint {
                         var h = "\(host)"
                         if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
                         lock.lock()
                         if found == nil { found = TVInfo(name: name, host: h); sem.signal() }
                         lock.unlock()
                     }
-                    if case .ready = st { conn.cancel() }
                 }
                 conn.start(queue: .global())
             }
@@ -89,6 +99,7 @@ enum TVDiscovery {
         browser.start(queue: .global())
         _ = sem.wait(timeout: .now() + timeout)
         browser.cancel()
+        lock.lock(); resolving.forEach { $0.cancel() }; resolving = []; lock.unlock()
         lock.lock(); defer { lock.unlock() }
         return found
     }
@@ -100,13 +111,14 @@ final class Link {
     let fd: Int32
     private let q = DispatchQueue(label: "tvcast.send", qos: .userInteractive)
     private let lock = NSLock()
-    private var pendingVideo = 0
+    private var pendingVideo = 0, pendingOther = 0
     private var closed = false
     private(set) var bytesSent = 0
     var onClosed: (() -> Void)?
     var onKeyRequest: (() -> Void)?
     /// The TV switched to another sender (a phone, another Mac).
-    var onTaken: (() -> Void)?
+    var onTaken: ((_ tvOff: Bool) -> Void)?
+    var onHidden: (() -> Void)?
     /// The TV's own volume (0...1) and mute, sent on connect and whenever its remote changes them.
     var onTVVolume: ((Float, Bool) -> Void)?
     var lastRTTms: Double = -1
@@ -129,11 +141,19 @@ final class Link {
         var one: Int32 = 1
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4)
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
-        // Small send buffer: a backlog must show up here (and frames get dropped), not hide in the kernel.
-        var buf: Int32 = 96 << 10
+        // A backlog must show up here (and pictures get skipped), not hide in the kernel. But not too
+        // small: a Mac leaves the Wi-Fi channel for ~95 ms at a time (AWDL: AirDrop, AirPlay), and
+        // 96 KB cut the measured throughput to that TV from ~90 to ~55 Mbit/s.
+        var buf: Int32 = 256 << 10
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, 4)
         var tos: Int32 = 0xB8 // DSCP EF: ask Wi-Fi to treat this as real-time traffic
         setsockopt(s, IPPROTO_IP, IP_TOS, &tos, 4)
+        // A TV that lost power or Wi-Fi never says goodbye: give up after a few seconds, not minutes.
+        // (Longer than the ~5 s the TV may take to bring its screen up.)
+        var stall = timeval(tv_sec: 8, tv_usec: 0)
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &stall, socklen_t(MemoryLayout<timeval>.size))
+        var dropAfter: Int32 = 8
+        setsockopt(s, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &dropAfter, 4)
         let flags = fcntl(s, F_GETFL)
         _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
         var ok = connect(s, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0
@@ -148,6 +168,14 @@ final class Link {
         guard ok else { Darwin.close(s); return nil }
         _ = fcntl(s, F_SETFL, flags)
         fd = s
+    }
+
+    // Only here: a queued block may still be writing after close(), and a closed number is reused
+    // by the next connection, which would then receive this one's bytes.
+    deinit { Darwin.close(fd) }
+
+    /// Call once, after the callbacks are set.
+    func startReading() {
         Thread { [weak self] in self?.readLoop() }.start()
     }
 
@@ -180,30 +208,38 @@ final class Link {
         if first { onClosed?() }
     }
 
+    private func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
+
     func send(_ type: UInt8, _ payload: Data) {
-        let d = Link.frame(type, payload)
-        q.async { [weak self] in
-            guard let self else { return }
-            self.bytesSent += d.count
-            if !self.writeAll(d) { self.fail() }
-        }
+        guard locked({ if closed { return false }; pendingOther += 1; return true }) else { return }
+        enqueue(Link.frame(type, payload)) { $0.pendingOther -= 1 }
     }
 
-    /// Sends a video frame unless the network is already behind; false if it was dropped.
-    func sendVideo(_ payload: Data, key: Bool) -> Bool {
-        lock.lock()
-        if !key && pendingVideo >= 3 { lock.unlock(); return false }
-        pendingVideo += 1
-        lock.unlock()
-        let d = Link.frame(2, payload)
+    /// Sound that would arrive late is dropped, so it never falls behind the picture.
+    func sendAudio(_ pcm: Data) {
+        if locked({ pendingOther > 16 }) { return }
+        send(4, pcm)
+    }
+
+    /// True while the network is behind. Asked BEFORE a frame is encoded: a picture that is never
+    /// encoded costs a little smoothness, while one dropped after encoding breaks the chain of
+    /// references and needs a key frame, which is ten times bigger and clogs the network further.
+    var videoBacklogged: Bool { locked { pendingVideo >= 2 } }
+
+    /// Sends an encoded video frame; it is never dropped (see videoBacklogged).
+    func sendVideo(_ payload: Data) {
+        guard locked({ if closed { return false }; pendingVideo += 1; return true }) else { return }
+        enqueue(Link.frame(2, payload)) { $0.pendingVideo -= 1 }
+    }
+
+    private func enqueue(_ d: Data, done: @escaping (Link) -> Void) {
         q.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.locked({ self.closed }) else { return }
             self.bytesSent += d.count
             let ok = self.writeAll(d)
-            self.lock.lock(); self.pendingVideo -= 1; self.lock.unlock()
+            self.locked { done(self) }
             if !ok { self.fail() }
         }
-        return true
     }
 
     func ping() {
@@ -245,7 +281,9 @@ final class Link {
             case 10:
                 onKeyRequest?()
             case 13:
-                onTaken?()
+                onTaken?(len == 1 && body[0] == 1)
+            case 20:
+                onHidden?()
             case 14 where len == 5:
                 let bits = body[0..<4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
                 onTVVolume?(Float(bitPattern: bits), body[4] != 0)
@@ -266,20 +304,27 @@ final class Link {
         return true
     }
 
-    /// Says goodbye (so the TV returns to what it was showing) and closes.
+    /// Says goodbye (so the TV returns to what it was showing) and closes. Never blocks for long,
+    /// even if the TV has stopped reading. Queued frames are skipped once `closed` is set.
     func close() {
-        lock.lock(); let wasClosed = closed; closed = true; lock.unlock()
-        if !wasClosed { q.sync { _ = writeAll(Link.frame(8, Data())) } }
+        let wasClosed = locked { () -> Bool in let was = closed; closed = true; return was }
+        if !wasClosed {
+            let sent = DispatchSemaphore(value: 0)
+            q.async { [self] in
+                let bye = Link.frame(8, Data())
+                _ = bye.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, bye.count, MSG_DONTWAIT) }
+                sent.signal()
+            }
+            _ = sent.wait(timeout: .now() + 0.15)
+        }
         shutdown(fd, SHUT_RDWR)
-        Darwin.close(fd)
     }
 }
 
 // MARK: - Mac sound output: BlackHole while streaming, volume forwarded to the TV
 
 final class SoundRouting {
-    private static let savedKey = "tvcast.originalOutputUID"
-    private var original: AudioDeviceID = 0
+    private static let savedKey = "tvcast.originalOutputUID", savedAlertsKey = "tvcast.originalAlertsUID"
     private(set) var blackHole: AudioDeviceID = 0
     private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     var onVolume: ((Float, Bool) -> Void)?
@@ -289,19 +334,20 @@ final class SoundRouting {
         AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    static func defaultOutput() -> AudioDeviceID {
-        var a = addr(kAudioHardwarePropertyDefaultOutputDevice)
+    private static let mainOutput = kAudioHardwarePropertyDefaultOutputDevice
+    private static let alertsOutput = kAudioHardwarePropertyDefaultSystemOutputDevice
+
+    private static func output(_ sel: AudioObjectPropertySelector) -> AudioDeviceID {
+        var a = addr(sel)
         var id = AudioDeviceID(0); var size = UInt32(4)
         AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &id)
         return id
     }
 
-    static func setDefaultOutput(_ id: AudioDeviceID) {
+    private static func setOutput(_ sel: AudioObjectPropertySelector, _ id: AudioDeviceID) {
         var dev = id
-        for sel in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice] {
-            var a = addr(sel)
-            AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, 4, &dev)
-        }
+        var a = addr(sel)
+        AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, 4, &dev)
     }
 
     private static func string(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? {
@@ -312,32 +358,47 @@ final class SoundRouting {
         return v.takeRetainedValue() as String
     }
 
-    private static func device(uid: String) -> AudioDeviceID? {
+    private static func devices() -> [AudioDeviceID] {
         var a = addr(kAudioHardwarePropertyDevices)
         var size = UInt32(0)
         AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size)
         var ids = [AudioDeviceID](repeating: 0, count: Int(size) / 4)
         AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &ids)
-        return ids.first { string($0, kAudioDevicePropertyDeviceUID) == uid }
+        return ids
+    }
+
+    private static func device(uid: String) -> AudioDeviceID? {
+        devices().first { string($0, kAudioDevicePropertyDeviceUID) == uid }
     }
 
     private static func findDevice(namePrefix: String) -> AudioDeviceID? {
-        var a = addr(kAudioHardwarePropertyDevices)
-        var size = UInt32(0)
-        AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size)
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / 4)
-        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &ids)
-        return ids.first { string($0, kAudioObjectPropertyName)?.hasPrefix(namePrefix) == true }
+        devices().first { string($0, kAudioObjectPropertyName)?.hasPrefix(namePrefix) == true }
+    }
+
+    /// The Mac's own speakers: where sound goes if the earlier output has been unplugged meanwhile.
+    private static func builtInOutput() -> AudioDeviceID? {
+        devices().first { id in
+            var a = addr(kAudioDevicePropertyTransportType)
+            var t = UInt32(0), size = UInt32(4)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, &t) == noErr, t == kAudioDeviceTransportTypeBuiltIn else { return false }
+            var sa = addr(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeOutput)
+            var n = UInt32(0)
+            return AudioObjectGetPropertyDataSize(id, &sa, 0, nil, &n) == noErr && n > 0
+        }
     }
 
     static var isAvailable: Bool { findDevice(namePrefix: "BlackHole") != nil }
 
-    /// If the app died while streaming, the Mac would stay silent: put the old output back.
+    /// Puts the outputs saved by start() back: after a cast, or at launch if the app died during one.
+    /// An output the person picked meanwhile is left alone.
     static func recoverIfNeeded() {
-        guard let uid = UserDefaults.standard.string(forKey: savedKey) else { return }
-        UserDefaults.standard.removeObject(forKey: savedKey)
-        if let bh = findDevice(namePrefix: "BlackHole"), defaultOutput() == bh, let dev = device(uid: uid) {
-            setDefaultOutput(dev)
+        let d = UserDefaults.standard
+        for (sel, key) in [(mainOutput, savedKey), (alertsOutput, savedAlertsKey)] {
+            guard let uid = d.string(forKey: key) else { continue }
+            if let bh = findDevice(namePrefix: "BlackHole"), output(sel) == bh, let dev = device(uid: uid) ?? builtInOutput() {
+                setOutput(sel, dev)
+            }
+            d.removeObject(forKey: key)
         }
     }
 
@@ -366,12 +427,11 @@ final class SoundRouting {
     func start() -> Bool {
         guard let bh = SoundRouting.findDevice(namePrefix: "BlackHole") else { return false }
         blackHole = bh
-        original = SoundRouting.defaultOutput()
-        if original != bh {
-            if let uid = SoundRouting.string(original, kAudioDevicePropertyDeviceUID) {
-                UserDefaults.standard.set(uid, forKey: SoundRouting.savedKey)
-            }
-            SoundRouting.setDefaultOutput(bh)
+        for (sel, key) in [(SoundRouting.mainOutput, SoundRouting.savedKey), (SoundRouting.alertsOutput, SoundRouting.savedAlertsKey)] {
+            let was = SoundRouting.output(sel)
+            guard was != bh else { continue }
+            if let uid = SoundRouting.string(was, kAudioDevicePropertyDeviceUID) { UserDefaults.standard.set(uid, forKey: key) }
+            SoundRouting.setOutput(sel, bh)
         }
         let notify: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
@@ -393,9 +453,7 @@ final class SoundRouting {
             AudioObjectRemovePropertyListenerBlock(blackHole, &addr, DispatchQueue.main, block)
         }
         listeners.removeAll()
-        if original != 0 && original != blackHole { SoundRouting.setDefaultOutput(original) }
-        original = 0
-        UserDefaults.standard.removeObject(forKey: SoundRouting.savedKey)
+        SoundRouting.recoverIfNeeded()
     }
 }
 
@@ -525,6 +583,7 @@ final class GPUWarm {
     private let pipeline: MTLComputePipelineState
     private let buffer: MTLBuffer
     private var running = false
+    private var run = 0            // buffers still in flight from an earlier run must not go on
     private var iterations: Int32 = 100_000
 
     init?() {
@@ -543,18 +602,21 @@ final class GPUWarm {
         queue = q; pipeline = p; buffer = b
     }
 
-    func start() {
-        // Only on mains power: it trades a little energy for ~2.5 ms, not worth it on battery.
+    /// Main thread; called again every second, so plugging or unplugging the charger takes effect.
+    /// Only on mains power: it trades a little energy for ~2.5 ms, not worth it on battery.
+    func update() {
         let onAC = (IOPSGetProvidingPowerSourceType(nil)?.takeUnretainedValue() as String?) == kIOPMACPowerKey
-        guard !running, onAC else { return }
+        guard onAC != running else { return }
+        if !onAC { stop(); return }
         running = true
-        submit(); submit()          // two in flight: no gap between them
+        run += 1
+        submit(run); submit(run)    // two in flight: no gap between them
     }
 
-    func stop() { running = false }
+    func stop() { running = false; run += 1 }
 
-    private func submit() {
-        guard running, let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() else { return }
+    private func submit(_ r: Int) {
+        guard running, r == run, let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() else { return }
         e.setComputePipelineState(pipeline)
         e.setBuffer(buffer, offset: 0, index: 0)
         var n = iterations
@@ -566,8 +628,9 @@ final class GPUWarm {
             // Aim for ~20 ms per buffer: long enough to cost nothing on the CPU, short enough to
             // stop promptly and never trip the GPU watchdog.
             let ms = (cb.gpuEndTime - cb.gpuStartTime) * 1000
-            if ms > 0 { self.iterations = Int32(max(1_000, min(5_000_000, Double(self.iterations) * 20 / ms))) }
-            self.submit()
+            guard cb.status == .completed, ms > 0 else { return }   // update() does not retry: optional
+            do { self.iterations = Int32(max(1_000, min(5_000_000, Double(self.iterations) * 20 / ms))) }
+            self.submit(r)
         }
         cb.commit()
     }
@@ -583,7 +646,12 @@ final class Encoder {
     // The capture is full resolution (for the sharp layer); video is scaled down on the GPU.
     private var transfer: VTPixelTransferSession?
     private var pool: CVPixelBufferPool?
+    /// Capture queue only.
     var forceKey = true
+    /// The encoder itself threw a requested key frame away (called on its own thread).
+    var onKeyLost: (() -> Void)?
+    var paused = false      // capture queue: the TV is not showing the picture
+    private var lastPts = CMTime.invalid
     private(set) var framesSent = 0
     private(set) var framesDropped = 0
     /// Per-stage timing (ms, summed; the stats timer reads and resets): screen change -> frame in
@@ -608,9 +676,10 @@ final class Encoder {
             kVTCompressionPropertyKey_ProfileLevel: hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_ConstrainedHigh_AutoLevel,
             kVTCompressionPropertyKey_AverageBitRate: Int(settings.mbps * 1_000_000),
             kVTCompressionPropertyKey_ExpectedFrameRate: settings.fps,
-            // Rare key frames: TCP never loses data and the TV asks for one when it needs it (start,
-            // resync). Key frames are big and make the TV decoder stall for a moment.
-            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 10,
+            // No periodic key frames: TCP never loses data and the TV asks for one when it needs it
+            // (start, resync). They are big (~0.5 MB) and make the TV decoder stall for a moment, and
+            // the first change after a still minute would otherwise be sent as one.
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 3600,
             kVTCompressionPropertyKey_MaxFrameDelayCount: 0,
             kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: true,
             // A quality floor: no block is ever coded coarsely, so a moving pointer or a dark scene
@@ -655,39 +724,68 @@ final class Encoder {
         if let session { VTCompressionSessionInvalidate(session) }
     }
 
-    func encode(_ pb: CVPixelBuffer, pts: CMTime) {
-        encodeOne(pb, pts: pts, repeated: false)
+    /// False if the network is behind and the picture was skipped (nothing was encoded).
+    func encode(_ pb: CVPixelBuffer, pts: CMTime) -> Bool {
+        encodeOne(pb, pts: pts, timed: true)
     }
 
     /// The same picture again, as an ordinary frame the TV shows: the encoder codes only what the
     /// last one got wrong, so a still screen gets sharper with each pass. Not counted in the stats.
-    func refine(_ pb: CVPixelBuffer, pts: CMTime) {
-        encodeOne(pb, pts: pts, repeated: false, timed: false)
+    func refine(_ pb: CVPixelBuffer, pts: CMTime) -> Bool {
+        encodeOne(pb, pts: pts, timed: false)
     }
 
-    private func encodeOne(_ pb: CVPixelBuffer, pts: CMTime, repeated: Bool, timed: Bool = true) {
-        guard let session else { return }
-        var frameProps: CFDictionary?
-        if forceKey {
-            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-            forceKey = false
+    private func encodeOne(_ pb: CVPixelBuffer, pts captured: CMTime, timed: Bool) -> Bool {
+        guard let session, !paused else { return false }
+        if link.videoBacklogged {
+            if timed { framesDropped += 1 }
+            return false
         }
+        // A refinement is stamped "now", which can be later than the next frame's capture time.
+        var pts = captured
+        if lastPts.isValid, pts <= lastPts { pts = lastPts + CMTime(value: 1000, timescale: 1_000_000) }
+        lastPts = pts
+        let forced = forceKey
+        let frameProps = forced ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        forceKey = false
         let arrived = CACurrentMediaTime()
         let captureMs = (arrived - pts.seconds) * 1000
         let pb = fit(pb)
-        VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
+        let sent = VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
                                         frameProperties: frameProps, infoFlagsOut: nil) { [weak self] status, _, sb in
-            guard status == noErr, let sb, let self else { return }
-            if !repeated && timed {
+            guard let self else { return }
+            guard status == noErr, let sb else {
+                if status != noErr { self.failed(status) }
+                if forced { self.onKeyLost?() }
+                return
+            }
+            self.failures = 0
+            if timed {
                 self.captureMsSum += captureMs
                 self.encodeMsSum += (CACurrentMediaTime() - arrived) * 1000
                 self.timedFrames += 1
             }
-            self.output(sb, repeated: repeated)
+            self.output(sb)
         }
+        if sent != noErr {
+            if forced { forceKey = true }
+            failed(sent)
+            return false
+        }
+        return true
     }
 
-    private func output(_ sb: CMSampleBuffer, repeated: Bool) {
+    /// The hardware encoder can go away (its service crashed, the Mac woke up). It never comes back
+    /// by itself: after a few errors in a row have the whole stream rebuilt.
+    private var failures = 0
+    var onBroken: ((Error) -> Void)?
+
+    private func failed(_ status: OSStatus) {
+        failures += 1
+        if failures == 3 { onBroken?(NSError(domain: NSOSStatusErrorDomain, code: Int(status))) }
+    }
+
+    private func output(_ sb: CMSampleBuffer) {
         var key = true
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
            let a = atts.first, let notSync = a[kCMSampleAttachmentKey_NotSync] as? Bool {
@@ -719,7 +817,7 @@ final class Encoder {
         guard CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total,
                                           dataPointerOut: &ptr) == noErr, let ptr else { return }
         var payload = Data(capacity: total + 16)
-        payload.append((key ? 1 : 0) | (repeated ? 2 : 0))
+        payload.append(key ? 1 : 0)
         // Wall-clock capture time, so the TV can tell how old the frame is when it is shown.
         var pts = wallMicros(CMSampleBufferGetPresentationTimeStamp(sb).seconds).bigEndian
         withUnsafeBytes(of: &pts) { payload.append(contentsOf: $0) }
@@ -734,12 +832,8 @@ final class Encoder {
                 off += n
             }
         }
-        if link.sendVideo(payload, key: key) {
-            if !repeated { framesSent += 1 }
-        } else {
-            framesDropped += 1
-            forceKey = true // a reference frame was skipped: resync on the next one
-        }
+        link.sendVideo(payload)
+        framesSent += 1
     }
 }
 
@@ -791,7 +885,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         w -= w % 2
         guard let enc = Encoder(link: link, width: vw, height: vh, settings: settings) else { throw CaptureError.encoder }
         encoder = enc
-        link.onKeyRequest = { [weak enc] in enc?.forceKey = true }
+        let needKey: () -> Void = { [weak self, weak enc] in self?.captureQueue.async { enc?.forceKey = true; enc?.paused = false } }
+        enc.onKeyLost = { [weak self, weak enc] in self?.captureQueue.async { enc?.forceKey = true } }
+        enc.onBroken = { [weak self] e in self?.onStopped?(e) }
+        link.onKeyRequest = needKey
+        link.onHidden = { [weak self, weak enc] in self?.captureQueue.async { enc?.paused = true } }
         if settings.tiles { tiler = Tiler(link: link, width: w, height: h, queue: captureQueue) }
 
         let cfg = SCStreamConfiguration()
@@ -815,13 +913,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: DispatchQueue(label: "tvcast.audio", qos: .userInteractive))
         }
         try await s.startCapture()
-        stream = s
-        startRefining()
-        warm?.start()
+        let late = captureQueue.sync { () -> Bool in
+            if !stopped { stream = s; startRefining() }
+            return stopped
+        }
+        if late { try? await s.stopCapture(); throw CancellationError() } // stopped while starting
     }
 
     /// The last frame, when it came, and how many refinement passes it has had.
-    private var still: (pb: CVPixelBuffer, at: Double, passes: Int)?
+    private var still: (pb: CVPixelBuffer, at: Double, passes: Int, shown: Bool)?
+    private var stopped = false
     private var refineTimer: DispatchSourceTimer?
     /// Seconds of stillness before each refinement pass.
     private let refineAfter = [0.12, 0.3, 0.7]
@@ -832,10 +933,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let t = DispatchSource.makeTimerSource(queue: captureQueue)
         t.schedule(deadline: .now() + 0.04, repeating: 0.04, leeway: .milliseconds(5))
         t.setEventHandler { [weak self] in
-            guard let self, let s = self.still, s.passes < self.refineAfter.count,
-                  CACurrentMediaTime() - s.at >= self.refineAfter[s.passes] else { return }
-            self.still?.passes += 1
-            self.encoder?.refine(s.pb, pts: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000))
+            guard let self, let s = self.still, let enc = self.encoder else { return }
+            let age = CACurrentMediaTime() - s.at
+            // Also here: the TV asked for a key frame, or the last picture was skipped while the
+            // network was behind, and nothing has moved since to carry it.
+            let owed = age > 0.05 && (enc.forceKey || !s.shown)
+            let pass = s.passes < self.refineAfter.count && age >= self.refineAfter[s.passes]
+            guard owed || pass, enc.refine(s.pb, pts: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000)) else { return }
+            self.still?.shown = true
+            if pass { self.still?.passes += 1 }
         }
         t.resume()
         refineTimer = t
@@ -843,25 +949,33 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let warm = ProcessInfo.processInfo.environment["TVCAST_NOWARM"] == nil ? GPUWarm() : nil
 
+    /// Main thread, once a second.
+    func tick() { if captureQueue.sync(execute: { encoder?.paused ?? false }) { warm?.stop() } else { warm?.update() } }
+
     func stop() {
         tiler?.stop()
         warm?.stop()
-        refineTimer?.cancel(); refineTimer = nil
-        guard let s = stream else { return }
-        stream = nil
-        s.stopCapture { _ in }
+        let s = captureQueue.sync { () -> SCStream? in
+            stopped = true
+            refineTimer?.cancel(); refineTimer = nil
+            still = nil
+            let s = stream
+            stream = nil
+            return s
+        }
+        s?.stopCapture { _ in }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         switch type {
         case .screen:
-            guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+            guard !stopped, let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                   let raw = atts.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
                   let pb = CMSampleBufferGetImageBuffer(sb) else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
             tiler?.frame(pb, hostSeconds: pts.seconds)   // exact pixels first: they are the fast path
-            encoder?.encode(pb, pts: pts)
-            still = (pb, CACurrentMediaTime(), 0)
+            let shown = encoder?.encode(pb, pts: pts) ?? false
+            still = (pb, CACurrentMediaTime(), 0, shown)
         case .audio:
             sendAudio(sb)
         default:
@@ -874,6 +988,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         onStopped?(error)
     }
+
+    private var silent = 0      // frames in a row
 
     private func sendAudio(_ sb: CMSampleBuffer) {
         guard let fmt = CMSampleBufferGetFormatDescription(sb),
@@ -915,7 +1031,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         }
-        link.send(4, out)
+        // Nothing is playing: after a second of pure silence let the radio and the TV rest.
+        silent = out.contains { $0 != 0 } ? 0 : silent + frames
+        if silent <= Int(asbd.mSampleRate) { link.sendAudio(out) }
     }
 }
 
@@ -951,7 +1069,15 @@ final class Session {
     var onState: ((State) -> Void)?
     var onStats: ((Stats) -> Void)?
     var onTV: ((TVInfo) -> Void)?
-    private(set) var state: State = .idle { didSet { if state != oldValue { onState?(state) } } }
+    private(set) var state: State = .idle {
+        didSet {
+            guard state != oldValue else { return }
+            if state == .reconnecting { lostAt = Date() }
+            onState?(state)
+        }
+    }
+    private var lostAt = Date()
+    private var resuming = false        // the next connection is our own doing, not the person's
     private(set) var mode: Mode?
     private(set) var tv: TVInfo?
 
@@ -967,6 +1093,12 @@ final class Session {
     private static let lastHostKey = "tvcast.lastHost", lastNameKey = "tvcast.lastName"
 
     init() {
+        // As with AirPlay, sleep ends the cast. Otherwise a Mac waking for a moment at night would
+        // connect again.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.running else { return }
+            self.stop()
+        }
         if let h = UserDefaults.standard.string(forKey: Session.lastHostKey) {
             tv = TVInfo(name: UserDefaults.standard.string(forKey: Session.lastNameKey) ?? "Телевизор", host: h)
         }
@@ -996,6 +1128,7 @@ final class Session {
         running = true
         mode = m
         generation += 1
+        resuming = false
         state = .connecting
         if m == .extend {
             guard let vs = VirtualScreen(name: tv?.name ?? "Телевизор") else {
@@ -1005,15 +1138,20 @@ final class Session {
             screen = vs
             waitForDisplay(vs, generation, started: Date())
         } else {
-            startSoundAndConnect()
+            connect(generation)
         }
     }
 
-    private func startSoundAndConnect() {
-        if settings.audio {
-            let s = SoundRouting()
-            if s.start() { sound = s }
-        }
+    /// Main thread. Applies changed settings to a running cast. The TV display stays, so windows on
+    /// it do not move. Without a link yet there is nothing to redo: begin() reads the settings.
+    func restart() {
+        guard running else { return }
+        if !settings.audio { sound?.restore(); sound = nil }
+        guard link != nil else { return }
+        generation += 1
+        teardownStream()
+        resuming = false
+        state = .connecting
         connect(generation)
     }
 
@@ -1022,7 +1160,7 @@ final class Session {
         if vs.isOnline {
             vs.arrange()
             if state == .waitingForDisplay { state = .connecting }
-            startSoundAndConnect()
+            connect(gen)
             return
         }
         let waited = Date().timeIntervalSince(started)
@@ -1035,6 +1173,15 @@ final class Session {
     }
 
     private func connect(_ gen: Int) {
+        // Not for ever: the TV was unplugged, say. Coming back hours later would surprise everyone.
+        if state == .reconnecting, Date().timeIntervalSince(lostAt) > 180 { fail("Телевизор не отвечает"); return }
+        // Do not call the TV before there is something to show it: it would open its screen for nothing.
+        if state == .reconnecting, let vs = screen, !vs.isOnline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                if self.running && gen == self.generation { self.connect(gen) }
+            }
+            return
+        }
         let cached = tv
         DispatchQueue.global(qos: .userInitiated).async {
             var info = cached
@@ -1060,19 +1207,25 @@ final class Session {
 
     private func begin(_ l: Link, _ gen: Int) {
         link = l
-        l.onClosed = { [weak self] in
+        resetWallClock()
+        // Only now that the TV has answered: while it does not, the Mac keeps its own sound.
+        if settings.audio && sound == nil {
+            let s = SoundRouting()
+            if s.start() { sound = s }
+        }
+        l.onClosed = { [weak self, weak l] in
             DispatchQueue.main.async {
-                guard let self, self.running, gen == self.generation, self.link === l else { return }
+                guard let self, let l, self.running, gen == self.generation, self.link === l else { return }
                 self.lost(gen)
             }
         }
-        l.onTaken = { [weak self] in
+        l.onTaken = { [weak self] tvOff in
             DispatchQueue.main.async {
                 guard let self, self.running, gen == self.generation else { return }
-                self.fail("Телевизор показывает другое устройство")
+                self.fail(tvOff ? "Телевизор выключен" : "Телевизор показывает другое устройство")
             }
         }
-        l.send(12, Data(Host.current().localizedName?.utf8 ?? "Mac".utf8))
+        l.send(12, Data(Host.current().localizedName?.utf8 ?? "Mac".utf8) + (resuming ? Data([0]) : Data()))
         l.ping()
         if let s = sound {
             // The Mac's volume keys drive the TV's real volume (with its own on-screen bar), and
@@ -1083,10 +1236,8 @@ final class Session {
             // TV usually sits) and square-rooted on the way back.
             var echo: (v: Float, m: Bool, at: Date)?
             s.onVolume = { [weak l] v, m in
-                if let e = echo {
-                    echo = nil                    // honoured once, and only right after we set it
-                    if abs(e.v - v) < 0.006, e.m == m, Date().timeIntervalSince(e.at) < 0.5 { return }
-                }
+                // One change is reported several times over (main volume, each channel, mute).
+                if let e = echo, abs(e.v - v) < 0.006, e.m == m, Date().timeIntervalSince(e.at) < 0.5 { return }
                 var d = Data()
                 var bits = (v * v).bitPattern.bigEndian
                 withUnsafeBytes(of: &bits) { d.append(contentsOf: $0) }
@@ -1103,25 +1254,34 @@ final class Session {
         }
         let displayID = mode == .extend ? (screen?.displayID ?? CGMainDisplayID()) : CGMainDisplayID()
         let c = Capture(link: l, displayID: displayID, settings: settings)
-        c.onStopped = { [weak self] err in
+        c.onStopped = { [weak self, weak c] err in
             DispatchQueue.main.async {
-                guard let self, gen == self.generation, self.running else { return }
-                self.fail(err.localizedDescription)
+                guard let self, let c, self.capture === c, self.running else { return }
+                // Stopped by the person or by a withdrawn permission: final. Anything else (a display
+                // went away, the Mac slept) is worth another try.
+                if (err as? SCStreamError)?.code == .userStopped || !CGPreflightScreenCaptureAccess() {
+                    self.fail(err.localizedDescription)
+                } else {
+                    self.lost(gen)
+                }
             }
         }
         capture = c
+        l.startReading()
+        startStats()
         Task {
             do {
                 try await c.start()
                 DispatchQueue.main.async {
-                    guard gen == self.generation, self.running else { return }
+                    guard self.capture === c, self.running else { c.stop(); return }
                     self.state = .streaming
-                    self.startStats()
                 }
             } catch {
                 DispatchQueue.main.async {
-                    guard gen == self.generation, self.running else { return }
+                    guard self.capture === c, self.running else { return }
                     let denied = !CGPreflightScreenCaptureAccess()
+                    // While reconnecting the display may still be waking up: keep trying.
+                    if self.state == .reconnecting, !denied { self.lost(gen); return }
                     self.fail(denied ? "Нет доступа к записи экрана" : error.localizedDescription)
                 }
             }
@@ -1130,9 +1290,14 @@ final class Session {
 
     private func lost(_ gen: Int) {
         teardownStream()
+        resuming = true
         state = .reconnecting
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             if self.running && gen == self.generation { self.connect(gen) }
+        }
+        // A blip is not worth switching the sound back and forth; a TV that stays away is.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            if self.running && self.link == nil { self.sound?.restore(); self.sound = nil }
         }
     }
 
@@ -1152,8 +1317,8 @@ final class Session {
     func stop() {
         running = false
         generation += 1
-        teardownStream()
         sound?.restore(); sound = nil
+        teardownStream()
         screen?.remember()
         screen = nil
         mode = nil
@@ -1166,8 +1331,10 @@ final class Session {
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 1, repeating: 1)
         t.setEventHandler { [weak self] in
-            guard let self, let l = self.link, let enc = self.capture?.encoder else { return }
-            l.ping()
+            guard let self, let l = self.link else { return }
+            l.ping()        // from the start: the TV gives up on a silent sender
+            guard self.state == .streaming, let enc = self.capture?.encoder else { return }
+            self.capture?.tick()
             var st = Stats(fps: Double(enc.framesSent - self.lastFrames), mbps: Double(l.bytesSent - self.lastBytes) * 8 / 1e6,
                            latencyMs: l.latencyMs, decodeMs: l.decodeMs, rttMs: l.lastRTTms, dropped: enc.framesDropped)
             st.tileMs = l.tileLatencyMs; st.tiles = l.tileCount

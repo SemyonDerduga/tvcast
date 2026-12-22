@@ -17,7 +17,7 @@ final class Model: ObservableObject {
         didSet {
             UserDefaults.standard.set(audioToTV, forKey: "tvcast.audio")
             session.settings.audio = audioToTV
-            if let m = mode { session.start(m) } // apply right away
+            session.restart() // apply right away
         }
     }
     /// The whole picture as 720p video instead of 1080p: less Wi-Fi traffic, softer picture.
@@ -26,7 +26,7 @@ final class Model: ObservableObject {
         didSet {
             UserDefaults.standard.set(fastMode, forKey: "tvcast.fast")
             session.settings.maxHeight = fastMode ? 720 : 1080
-            if let m = mode { session.start(m) }
+            session.restart()
         }
     }
     @Published var launchAtLogin: Bool {
@@ -282,10 +282,14 @@ struct Panel: View {
         .animation(.panel, value: m.tv?.name)
     }
 
+    /// The rings play for a moment when a cast starts. Running for its whole length they would keep
+    /// the mirrored screen changing at 60 fps: constant encoding, and a picture that never settles.
+    @State private var ringing = false
+
     private var header: some View {
         HStack(spacing: 10) {
             ZStack {
-                Broadcast(active: m.state == .streaming)
+                Broadcast(active: ringing)
                 Circle().fill(m.active ? Color.accentColor : Color.primary.opacity(0.1))
                     .shadow(color: Color.accentColor.opacity(m.active ? 0.45 : 0), radius: 8, y: 2)
                 Image(systemName: m.active ? "tv.fill" : "tv")
@@ -296,6 +300,12 @@ struct Panel: View {
             }
             .frame(width: 34, height: 34)
             .animation(.panel, value: m.active)
+            .task(id: m.state == .streaming) {
+                ringing = m.state == .streaming
+                guard ringing else { return }
+                try? await Task.sleep(nanoseconds: 3_600_000_000)
+                ringing = false
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text("Телевизор").font(.system(size: 13, weight: .semibold))
                 HStack(spacing: 5) {
