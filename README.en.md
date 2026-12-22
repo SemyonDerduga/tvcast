@@ -145,7 +145,7 @@ The last one draws the frame that jumps straight to whatever is under the pointe
 
 ### 3. Phone
 
-Install [`tvcast-phone.apk`](https://github.com/SemyonDerduga/tvcast/releases/latest/download/tvcast-phone.apk), tap **Показать** (Show) and confirm the system screen-sharing prompt. For one-tap casting, add the **На телевизор** tile to Quick Settings.
+Open **Трансляция** on the TV and scan its QR code with the phone, or download [`tvcast-phone.apk`](https://github.com/SemyonDerduga/tvcast/releases/latest/download/tvcast-phone.apk) yourself. Install it, tap **Показать** (Show) and confirm the system screen-sharing prompt. For one-tap casting, add the **На телевизор** tile to Quick Settings.
 
 ## Usage
 
