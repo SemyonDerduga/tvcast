@@ -42,7 +42,12 @@ import java.util.concurrent.ArrayBlockingQueue;
  *                   length u32, zlib-compressed BGRA pixels (exact, row-major)
  *  18 CLEAR         pts u64 of the video frame that shows motion here, count u16, rects x, y, w, h u16
  *  19 TILE_STATS    to the sender: count u32, Σ capture→drawn µs u64, max µs u64 (once a second)
- *  13 TAKEN         to the sender: another device took over the screen; do not reconnect
+ *  12 HELLO         always first: the sender's name; a zero byte at its end marks an automatic
+ *                   reconnection, which may neither push another sender aside nor wake the TV
+ *  13 TAKEN         to the sender: another device took over the screen; do not reconnect.
+ *                   With a byte 1: the TV has been turned off
+ *  20 HIDDEN        to the sender: the picture is not on screen now, no need to send any. Ends with
+ *                   the next KEY_REQUEST (10)
  */
 final class Receiver {
     static final String TAG = "tvcast";
@@ -91,6 +96,7 @@ final class Receiver {
         t.configure(w, h);
         Listener l = listener;
         if (l != null) l.onLayerSize(w, h);
+        t.awaitReady();
     }
 
     /** Unpacks exact pixels here (network thread), then hands them to the UI thread to draw. */
@@ -140,18 +146,24 @@ final class Receiver {
     private NsdManager.RegistrationListener nsdListener;
 
     // Per-connection state, only touched by the connection thread (and the drain thread).
-    private MediaCodec decoder;
+    private volatile MediaCodec decoder;
+    // Which appearance of the video surface the decoder draws to. Counted, because Android hands out
+    // the same Surface object again after it was destroyed and re-created.
+    private int decoderSurfaceNo;
+    private volatile int surfaceNo;
     private byte[] csd;
-    private int videoW, videoH;
+    private volatile int videoW, videoH;
     private Thread drainThread;
     private AudioOut audio;
     private float volume = 1f;
     private volatile OutputStream outStream;
-    private DataInputStream inStream;
-    private boolean needKey = true;
+    private volatile boolean live;          // a sender is connected
+    private volatile boolean needKey = true;
     private long lastRecover;
     private volatile boolean firstFrame;
     private long lastKeyRequest;
+    private final java.util.concurrent.ScheduledExecutorService keyTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean keyTimerSet = new java.util.concurrent.atomic.AtomicBoolean();
     /** Frames handed to the decoder and not yet out, by capture time (decode order = output order). */
     private final java.util.concurrent.ConcurrentSkipListMap<Long, Long> queuedAt = new java.util.concurrent.ConcurrentSkipListMap<>();
     private long statCount, statE2E, statDecode, statMax, statSince;
@@ -159,13 +171,32 @@ final class Receiver {
 
     private Receiver(Context ctx) { this.ctx = ctx; }
 
-    void setListener(Listener l) { listener = l; }
+    /** The screen (re)opened. During a cast it is told so at once: the callbacks it missed don't repeat. */
+    void setListener(Listener l) {
+        listener = l;
+        if (!live) return;
+        l.onStreaming(true);
+        if (videoW > 0) l.onVideoSize(videoW, videoH);
+    }
+
+    /** The screen closed. A newer one may have registered already: that one stays. */
+    void dropListener(Listener l, TileLayer t) {
+        if (listener == l) listener = null;
+        if (tiles == t) tiles = null;
+    }
 
     void setSurface(Surface s) {
         synchronized (surfaceLock) {
             surface = s;
+            surfaceNo++;
             surfaceLock.notifyAll();
         }
+        // The screen came back mid-cast: the decoder is rebuilt for it by the next key frame.
+        if (live) { needKey = true; keyTimer.execute(this::requestKey); }
+    }
+
+    void dropSurface(Surface s) {
+        synchronized (surfaceLock) { if (surface == s) surface = null; }
     }
 
     synchronized void start() {
@@ -220,31 +251,23 @@ final class Receiver {
     }
 
     private volatile Socket current;
-    private volatile Thread sessionThread;
+    private String currentName;             // guarded by takeover
+    private boolean endedHidden;            // session threads, one after another
+    private Thread sessionThread;
+    private final Object takeover = new Object();
 
     private void serve() {
         while (true) {
-            try (ServerSocket server = new ServerSocket(PORT)) {
+            try (ServerSocket server = new ServerSocket()) {
                 server.setReuseAddress(true);
+                // Set here, not on the accepted socket, so it is in force from the first packet. Small
+                // on purpose: what waits here is delay. A sender that sees it full skips pictures.
+                server.setReceiveBufferSize(128 << 10);
+                server.bind(new java.net.InetSocketAddress(PORT));
                 status("Жду подключения…");
                 while (true) {
                     final Socket s = server.accept();
-                    // The newest sender wins (as with AirPlay): end the current session first.
-                    Socket prev = current;
-                    Thread prevThread = sessionThread;
-                    if (prev != null) {
-                        // Tell the old sender it was replaced, so it stops instead of reconnecting.
-                        try { OutputStream o = prev.getOutputStream(); synchronized (o) { o.write(new byte[]{13, 0, 0, 0, 0}); o.flush(); } }
-                        catch (IOException ignored) { }
-                        try { prev.close(); } catch (IOException ignored) { }
-                    }
-                    if (prevThread != null) try { prevThread.join(3000); } catch (InterruptedException ignored) { }
-                    current = s;
-                    sessionThread = new Thread(() -> {
-                        handle(s);
-                        if (current == s) { current = null; status("Жду подключения…"); }
-                    }, "tvcast-session");
-                    sessionThread.start();
+                    new Thread(() -> admit(s), "tvcast-session").start();
                 }
             } catch (IOException e) {
                 Log.w(TAG, "server", e);
@@ -253,31 +276,103 @@ final class Receiver {
         }
     }
 
-    private void handle(Socket s) {
-        Listener l = listener;
+    /** Lets a sender in once it has introduced itself: a mere port probe must not end a cast. */
+    private void admit(Socket s) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        DataInputStream in;
+        boolean retry;
+        String name;
         try {
             s.setTcpNoDelay(true);
-            s.setReceiveBufferSize(256 << 10);
+            s.setSoTimeout(5000);
+            in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 64 << 10));
+            if (in.readUnsignedByte() != 12) throw new IOException("no hello");
+            int len = in.readInt();
+            if (len < 0 || len > 4096) throw new IOException("bad hello");
+            byte[] b = new byte[len];
+            in.readFully(b);
+            retry = len > 0 && b[len - 1] == 0;
+            name = new String(b, 0, retry ? len - 1 : len, "UTF-8");
+        } catch (IOException e) {
+            try { s.close(); } catch (IOException ignored) { }
+            return;
+        }
+        synchronized (takeover) {
+            // The newest sender wins (as with AirPlay): end the current session first.
+            Socket prev = current;
+            if (retry) {
+                // Nobody pressed anything: the sender is only trying to get back to where it was.
+                boolean off = !((android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE)).isInteractive();
+                // By name too: a Mac that went from cable to Wi-Fi comes back from another address.
+                boolean other = prev != null && !prev.getInetAddress().equals(s.getInetAddress()) && !name.equals(currentName);
+                if (off || other) {
+                    Log.i(TAG, "reconnection refused: " + (other ? "another sender" : "the TV is off"));
+                    try {
+                        s.getOutputStream().write(other ? new byte[]{13, 0, 0, 0, 0} : new byte[]{13, 0, 0, 0, 1, 1});
+                        s.shutdownOutput();
+                        s.setSoTimeout(1000);
+                        while (in.read() >= 0) { }      // closing with unread data would discard the answer
+                    } catch (IOException ignored) { }
+                    try { s.close(); } catch (IOException ignored) { }
+                    return;
+                }
+            }
+            if (prev != null) {
+                // Tell the old sender it was replaced, so it stops instead of reconnecting.
+                final Socket p = prev;
+                Thread bye = new Thread(() -> {
+                    try { OutputStream o = p.getOutputStream(); synchronized (o) { o.write(new byte[]{13, 0, 0, 0, 0}); o.flush(); } }
+                    catch (IOException ignored) { }
+                });
+                bye.start();        // it may have stopped reading: never wait for it for long
+                try { bye.join(300); } catch (InterruptedException ignored) { }
+                try { prev.close(); } catch (IOException ignored) { }
+            }
+            // Its decoder and sound must be gone before ours start: there is one of each.
+            if (sessionThread != null) try { sessionThread.join(8000); } catch (InterruptedException ignored) { }
+            current = s;
+            currentName = name;
+            sessionThread = Thread.currentThread();
+        }
+        handle(s, in, name, retry && endedHidden);
+        if (current == s) { current = null; status("Жду подключения…"); }
+    }
+
+    private void handle(Socket s, DataInputStream in, String name, boolean behind) {
+        android.net.wifi.WifiManager.WifiLock wifi = null;
+        try {
+            // Senders ping every second; one that has gone silent has left the network.
+            s.setSoTimeout(15000);
+            // Keeps the Wi-Fi chip from dozing between frames.
+            wifi = ((android.net.wifi.WifiManager) ctx.getSystemService(Context.WIFI_SERVICE))
+                    .createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "tvcast");
+            wifi.acquire();
             // Bring the screen to the front whatever the TV is showing (Home, another app, or nothing).
-            wakeScreen();
             firstFrame = false;
+            // Unless the viewer had left the cast for something else before the link broke.
+            if (!behind) {
+            wakeScreen();
             Intent i = new Intent(ctx, ScreenActivity.class);
             // "auto": the TV was showing something else, so go back to it when the Mac stops.
             i.putExtra("auto", !ScreenActivity.resumed);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
             ctx.startActivity(i);
             for (int k = 0; k < 30 && listener == null; k++) Thread.sleep(100);
-            Listener cur = listener;
-            if (cur != null) cur.onStreaming(true);
-            status("Подключено");
-            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 1 << 18));
+            }
+            hidden = behind;
+            shown = false;
+            hiddenSaid = 0;
+            int asleep = 0;
             OutputStream out = s.getOutputStream();
             outStream = out;
-            inStream = in;
+            needKey = true;
+            live = true;
+            Listener cur = listener;
+            if (cur != null) { cur.onStreaming(true); cur.onPeer(name); }
+            status("Подключено");
             lastSetIndex = -1;
             reportTvVolume(true);   // the sender adopts the TV's current level
             watchTvVolume(true);
-            needKey = true;
             byte[] buf = new byte[1 << 20];
             while (true) {
                 int type = in.readUnsignedByte();
@@ -303,11 +398,13 @@ final class Receiver {
                         System.arraycopy(buf, 0, pong, 5, len);
                         ByteBuffer.wrap(pong, 5 + len, 8).putLong(wallUs());
                         synchronized (out) { out.write(pong); out.flush(); }
-                        break;
-                    }
-                    case 12: {
-                        Listener cur2 = listener;
-                        if (cur2 != null) cur2.onPeer(new String(buf, 0, len, "UTF-8"));
+                        // Turned off by its remote: that ends the cast, or the Mac would stay without sound.
+                        boolean on = ((android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE)).isInteractive();
+                        asleep = on ? 0 : asleep + 1;
+                        if (asleep >= 4) {
+                            synchronized (out) { out.write(new byte[]{13, 0, 0, 0, 1, 1}); out.flush(); }
+                            throw new EOFException("the TV is off");
+                        }
                         break;
                     }
                     case 8: throw new EOFException("bye");
@@ -320,10 +417,15 @@ final class Receiver {
             Log.w(TAG, "session", e);
         } finally {
             try { s.close(); } catch (IOException ignored) { }
-            if (current == s || current == null) watchTvVolume(false);
+            endedHidden = hidden || shown && surface == null;
+            live = false;
+            outStream = null;
+            if (wifi != null) wifi.release();
+            watchTvVolume(false);
             releaseDecoder();
             if (audio != null) { audio.release(); audio = null; }
             csd = null;
+            videoW = videoH = 0;
             TileLayer tl = tiles;
             if (tl != null) tl.reset();
             Listener ll = listener;
@@ -345,19 +447,28 @@ final class Receiver {
         videoW = w; videoH = h; csd = newCsd; hevc = isHevc;
         Listener l = listener;
         if (l != null) l.onVideoSize(w, h);
+        // Off screen: the key frame that comes with the screen starts the decoder. No waiting here,
+        // the sound comes through this thread too.
+        if (surface == null && hidden) return;
         startDecoder();
     }
+
+    private boolean closed() { Socket s = current; return s == null || s.isClosed(); }
 
     private void startDecoder() {
         Surface surf;
         synchronized (surfaceLock) {
             long until = System.currentTimeMillis() + 5000;
-            while (surface == null && System.currentTimeMillis() < until) {
+            while (surface == null && !shown && System.currentTimeMillis() < until && !closed()) {
                 try { surfaceLock.wait(200); } catch (InterruptedException ignored) { }
             }
             surf = surface;
+            decoderSurfaceNo = surfaceNo;
         }
+        if (surf == null && shown) return;      // left the screen: see onVideoConfig
         if (surf == null) { status("Нет экрана для видео"); return; }
+        firstFrame = false;     // whoever shows this picture first lifts the waiting screen
+        MediaCodec c = null;
         try {
             String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
             MediaFormat f = MediaFormat.createVideoFormat(mime, videoW, videoH);
@@ -379,17 +490,22 @@ final class Receiver {
             f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 << 20);
             nudge.configure(csd);
             Log.i(TAG, "decoder: sps rewritten=" + (cfg != csd) + ", nudge=" + nudge.ready());
-            MediaCodec c = MediaCodec.createDecoderByType(mime);
+            c = MediaCodec.createDecoderByType(mime);
             c.configure(f, surf, null, 0);
             c.start();
             decoder = c;
-            drainThread = new Thread(() -> drain(c), "tvcast-drain");
+            shown = true;
+            final MediaCodec dc = c;
+            drainThread = new Thread(() -> drain(dc), "tvcast-drain");
             drainThread.start();
             status("Показываю " + videoW + "×" + videoH + (hevc ? " HEVC" : " H.264"));
         } catch (Exception e) {
             Log.e(TAG, "decoder", e);
             status("Ошибка декодера: " + e.getMessage());
             decoder = null;
+            // It may hold the TV's only hardware decoder: left to the garbage collector it would
+            // block the next attempt.
+            if (c != null) try { c.release(); } catch (Exception ignored) { }
         }
     }
 
@@ -401,26 +517,47 @@ final class Receiver {
         return null;
     }
 
+    // Session thread only.
+    private boolean hidden;         // the screen is gone, or was when last looked
+    private boolean shown;          // this session has had a picture on screen
+    private long hiddenSaid;
+
     private void onVideoFrame(byte[] b, int len) {
         MediaCodec c = decoder;
         int flags = b[0];
         boolean key = (flags & 1) != 0;
-        if (c == null) {
+        if (surface == null) {
+            // Home or Back during a cast: only the sound goes on, and the decoder is free for others.
             needKey = true;
-            if (csd != null) recoverDecoder("no decoder");
-            if ((c = decoder) == null) return;
+            if (c != null) releaseDecoder();
+            OutputStream out = outStream;
+            hidden = true;
+            long now = android.os.SystemClock.uptimeMillis();
+            // Again if pictures still come: the sender may have started afresh (a phone turned round).
+            if (out != null && now - hiddenSaid > 1000) {
+                hiddenSaid = now;
+                try { synchronized (out) { out.write(new byte[]{20, 0, 0, 0, 0}); out.flush(); } } catch (IOException ignored) { }
+                // The screen came back at this very moment: its request must come after this message.
+                if (surface != null) { synchronized (this) { lastKeyRequest = 0; } requestKey(); }
+            }
+            return;
         }
-        // Never let a queue build up: if more data is already waiting behind this frame, this frame
-        // is stale. Skip to the next key frame (and ask the Mac for one right away).
-        int waiting = 0;
-        try { waiting = inStream.available(); } catch (IOException ignored) { }
-        if (!key && waiting > (96 << 10)) needKey = true;
-        if (needKey && !(key && waiting < (96 << 10))) { requestKey(); return; }
+        hidden = false;
+        if (c == null || surfaceNo != decoderSurfaceNo) {
+            needKey = true;
+            if (csd != null) recoverDecoder(c == null ? "no decoder" : "new surface");
+            if ((c = decoder) == null || surfaceNo != decoderSurfaceNo) { requestKey(); return; }
+        }
+        // A frame is never thrown away for being late: that would break the chain of references and
+        // need a key frame, many times bigger. Senders skip pictures before encoding them instead.
+        if (needKey && !key) { requestKey(); return; }
         needKey = false;
         long pts = ByteBuffer.wrap(b, 1, 8).getLong();
         try {
-            int idx = c.dequeueInputBuffer(20000);
-            if (idx < 0) { needKey = true; requestKey(); return; } // decoder is behind: drop, resync on a key frame
+            // While the decoder is busy just wait: the sender notices and slows down.
+            int idx = -1;
+            for (int k = 0; k < 25 && idx < 0; k++) idx = c.dequeueInputBuffer(20000);
+            if (idx < 0) { recoverDecoder("decoder stuck"); requestKey(); return; }
             ByteBuffer ib = c.getInputBuffer(idx);
             ib.clear();
             ib.put(b, 9, len - 9);
@@ -446,27 +583,30 @@ final class Receiver {
             // away when another app (a player left running in the background) grabs it. It never
             // comes back by itself, so build a new one and resync on a key frame.
             recoverDecoder("decoder lost: " + e);
+            requestKey();
         } catch (Exception e) {
             Log.w(TAG, "queue", e);
+            needKey = true;     // this frame never reached the decoder; the next ones build on it
+            requestKey();
         }
     }
 
     private void recoverDecoder(String why) {
         long now = System.currentTimeMillis();
+        needKey = true;
         if (now - lastRecover < 1000) return;
         lastRecover = now;
         Log.w(TAG, "restarting decoder (" + why + ")");
         releaseDecoder();
-        needKey = true;
         startDecoder();
-        requestKey();
     }
 
     private void drain(MediaCodec c) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         while (decoder == c) {
             try {
-                int idx = c.dequeueOutputBuffer(info, 10000);
+                int idx = c.dequeueOutputBuffer(info, 50000);
                 if (idx >= 0) {
                     // Render now, ignoring timestamps: lowest possible delay. The screen takes one
                     // frame per refresh, so if newer frames are already inside the decoder, skip
@@ -476,7 +616,7 @@ final class Receiver {
                     if (repeats.remove(pts)) {
                         // The nudge frame: same picture as the one already on screen.
                         c.releaseOutputBuffer(idx, false);
-                        if (repeats.size() > 64) repeats.clear();
+                        if (repeats.size() > 64) repeats.headSet(pts).clear();
                         continue;
                     }
                     queuedAt.headMap(pts).clear();
@@ -495,17 +635,28 @@ final class Receiver {
                     if (tl != null) tl.videoShown(pts);
                 }
             } catch (Exception e) {
+                // Taken away while the screen stands still: no frame would come to notice it.
+                if (decoder == c) { needKey = true; requestKey(); }
                 break;
             }
         }
     }
 
-    private void requestKey() {
-        long now = System.currentTimeMillis();
-        if (now - lastKeyRequest < 300) return;
-        lastKeyRequest = now;
+    /**
+     * Asks the sender for a key frame, and again every second until one gets decoded: on a still
+     * screen nothing else would ever come to repair the picture.
+     */
+    private synchronized void requestKey() {
         OutputStream out = outStream;
         if (out == null) return;
+        long now = System.currentTimeMillis();
+        boolean tooSoon = now - lastKeyRequest < 300;
+        if (keyTimerSet.compareAndSet(false, true)) keyTimer.schedule(() -> {
+            keyTimerSet.set(false);
+            if (needKey && live && surface != null) requestKey();
+        }, tooSoon ? 300 : 1000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (tooSoon) return;
+        lastKeyRequest = now;
         try { synchronized (out) { out.write(new byte[]{10, 0, 0, 0, 0}); out.flush(); } } catch (IOException ignored) { }
     }
 
@@ -548,6 +699,8 @@ final class Receiver {
             try { c.stop(); } catch (Exception ignored) { }
             try { c.release(); } catch (Exception ignored) { }
         }
+        queuedAt.clear();
+        repeats.clear();
     }
 
     private void onAudioConfig(byte[] b, int len) {
@@ -678,7 +831,8 @@ final class Receiver {
         void setVolume(float v) { try { track.setVolume(v); } catch (Exception ignored) { } }
 
         private void loop() {
-            int queued;
+            int queued, least = Integer.MAX_VALUE;
+            long since = System.nanoTime();
             while (running) {
                 try {
                     byte[] b = q.take();
@@ -687,6 +841,15 @@ final class Receiver {
                     queued = 0;
                     for (byte[] x : q) queued += x.length;
                     if (queued > maxQueuedBytes) continue;
+                    // Sound comes in as fast as it goes out, so what one burst left waiting would
+                    // stay for good, and the sound late with it. Never below 20 ms for 2 s: spare.
+                    least = Math.min(least, queued);
+                    long now = System.nanoTime();
+                    if (now - since > 2_000_000_000L) {
+                        boolean spare = least > maxQueuedBytes / 3;
+                        since = now; least = Integer.MAX_VALUE;
+                        if (spare) continue;
+                    }
                     track.write(b, 0, b.length);
                 } catch (InterruptedException e) {
                     break;

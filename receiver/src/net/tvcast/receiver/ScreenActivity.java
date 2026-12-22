@@ -68,6 +68,10 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         video = new SurfaceView(this);
+        // One size for good: the picture is only scaled when its shape changes. Resizing the surface
+        // while the decoder draws into it (a phone being turned) sometimes left Android 9 with the
+        // new position and the old size: a tiny picture, or none.
+        video.getHolder().setFixedSize(1920, 1080);
         video.getHolder().addCallback(this);
         root.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         tileLayer = new TileLayer(this);
@@ -111,8 +115,8 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
 
     @Override
     protected void onDestroy() {
-        Receiver.get(this).setListener(null);
-        Receiver.get(this).setTiles(null);
+        Receiver.get(this).dropListener(this, tileLayer);
+        tileLayer.destroy();
         super.onDestroy();
     }
 
@@ -292,8 +296,8 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
             if (resumed) ambient.start();
             if (auto) {
                 // The Mac stopped: return to whatever the TV was showing before.
-                auto = false;
-                root.postDelayed(() -> { if (!streaming) moveTaskToBack(true); }, 900);
+                // Not if another cast has taken its place by then: that one inherits the promise.
+                root.postDelayed(() -> { if (!streaming && auto) { auto = false; moveTaskToBack(true); } }, 900);
             }
         });
     }
@@ -320,7 +324,7 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
 
     @Override public void surfaceCreated(SurfaceHolder h) { Receiver.get(this).setSurface(h.getSurface()); }
     @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
-    @Override public void surfaceDestroyed(SurfaceHolder h) { Receiver.get(this).setSurface(null); }
+    @Override public void surfaceDestroyed(SurfaceHolder h) { Receiver.get(this).dropSurface(h.getSurface()); }
 
     // ---------- drawing ----------
     // Everything below is drawn from bitmaps or a few strokes per frame, so a 32-bit TV GPU keeps

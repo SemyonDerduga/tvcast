@@ -91,17 +91,42 @@ final class TileLayer extends SurfaceView implements SurfaceHolder.Callback {
         getHolder().setFormat(PixelFormat.TRANSLUCENT);
         setZOrderMediaOverlay(true);   // above the video surface, below the app's window
         getHolder().addCallback(this);
+        setVisibility(GONE);
+    }
+
+    private volatile boolean active;
+    private final java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
+
+    /** Waits for the surface of a layer just switched on: pixels that come sooner would be lost. */
+    void awaitReady() {
+        try { ready.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) { }
+    }
+
+    /** The screen is gone for good: gives the GL context and the thread back. */
+    void destroy() {
+        gl.post(() -> {
+            if (dpy != EGL14.EGL_NO_DISPLAY && ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx);
+            ctx = EGL14.EGL_NO_CONTEXT;
+            thread.quitSafely();
+        });
     }
 
     // ---- API (any thread) ----
 
     /** A new stream: size of the layer in pixels; nothing covered yet. */
     void configure(int w, int h) {
+        active = true;
+        // The view exists only while the layer is in use: a full-screen overlay costs memory and
+        // composition time even when it is empty.
+        post(() -> setVisibility(VISIBLE));
         gl.post(() -> { fullW = w; fullH = h; texReady = false; clears.clear(); prepare(); requestDraw(); });
     }
 
     /** The stream ended: nothing of it stays on screen. */
     void reset() {
+        if (!active) return;
+        active = false;
+        post(() -> setVisibility(GONE));
         gl.post(() -> {
             fullW = fullH = 0; texReady = false;
             clears.clear(); undrawn.clear();
@@ -161,6 +186,7 @@ final class TileLayer extends SurfaceView implements SurfaceHolder.Callback {
 
     /** The video frame with this timestamp is now on screen. */
     void videoShown(long pts) {
+        if (!active) return;
         gl.post(() -> { if (applyClears(pts, Long.MIN_VALUE)) requestDraw(); });
     }
 
@@ -254,7 +280,7 @@ final class TileLayer extends SurfaceView implements SurfaceHolder.Callback {
     @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {
         gl.post(() -> {
             surfW = w; surfH = hh;
-            if (initEgl(h)) requestDraw();
+            if (initEgl(h)) { ready.countDown(); requestDraw(); }
         });
     }
 
@@ -269,7 +295,7 @@ final class TileLayer extends SurfaceView implements SurfaceHolder.Callback {
             }
             done.countDown();
         });
-        try { done.await(); } catch (InterruptedException ignored) { }
+        try { done.await(1, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
     }
 
     // ---- GL thread ----

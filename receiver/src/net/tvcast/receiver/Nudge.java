@@ -46,17 +46,20 @@ final class Nudge {
     void observe(byte[] data, int off, int len) {
         if (!ready) return;
         try {
-            for (int[] n : nals(data, off, off + len)) {
-                int h = data[n[0]] & 0xff, type = h & 0x1f, refIdc = (h >> 5) & 3;
+            // The first slice says it all, and it is near the start: no need to walk the whole frame.
+            int end = off + len;
+            for (int i = off; i + 3 < end; i++) {
+                if (data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1) continue;
+                int at = i + 3, h = data[at] & 0xff, type = h & 0x1f, refIdc = (h >> 5) & 3;
                 if (type != 1 && type != 5) continue;
-                Bits r = new Bits(unescape(data, n[0] + 1, Math.min(n[1], n[0] + 1 + 32)));
+                Bits r = new Bits(unescape(data, at + 1, Math.min(end, at + 1 + 32)));
                 r.ue(); r.ue(); r.ue();                 // first_mb, slice_type, pps_id
                 int frameNum = r.u(log2MaxFrameNum);
                 if (type == 5) r.ue();                  // idr_pic_id
                 if (pocType == 0) lastPocLsb = r.u(log2MaxPocLsb);
                 if (refIdc != 0) lastRefFrameNum = frameNum;
                 have = true;
-                return;                                  // the first slice says it all
+                return;
             }
         } catch (Exception e) {
             have = false;

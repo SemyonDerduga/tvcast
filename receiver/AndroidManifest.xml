@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="net.tvcast.receiver"
-    android:versionCode="5"
-    android:versionName="2.2.1">
+    android:versionCode="6"
+    android:versionName="2.3">
 
     <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="28" />
 
@@ -16,6 +16,8 @@
          focused view (one-click fix). See PointerWatch. -->
     <uses-permission android:name="android.permission.DUMP" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <!-- Also optional, over adb: the frame around the item under the pointer. See Highlight. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
