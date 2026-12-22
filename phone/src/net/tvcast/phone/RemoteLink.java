@@ -22,7 +22,7 @@ final class RemoteLink {
             KEY_UP = 103, KEY_DOWN = 108, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_SELECT = 353;
 
     interface Listener { void onState(int state); }
-    static final int CONNECTING = 0, READY = 1, UNSUPPORTED = 2, OFFLINE = 3;
+    static final int CONNECTING = 0, READY = 1, UNSUPPORTED = 2, OFFLINE = 3, TAKEN = 4;
 
     private final String host;
     private final Listener listener;
@@ -33,7 +33,8 @@ final class RemoteLink {
     private volatile boolean running = true;
     private volatile int state = CONNECTING;
     private Thread thread;
-    private Socket socket;
+    private volatile Socket socket;
+    private volatile boolean taken;
 
     RemoteLink(String host, Listener listener) {
         this.host = host;
@@ -44,23 +45,28 @@ final class RemoteLink {
 
     int state() { return state; }
 
+    /** Another phone took the remote over: take it back, but only when the person touches this one. */
+    void takeBack() {
+        synchronized (lock) { if (state == TAKEN) { taken = false; lock.notifyAll(); } }
+    }
+
     void move(float x, float y) {
-        synchronized (lock) { dx += x; dy += y; lock.notify(); }
+        synchronized (lock) { dx += x; dy += y; lock.notifyAll(); }
     }
 
     void scroll(int v, int h) {
-        synchronized (lock) { scrollV += v; scrollH += h; lock.notify(); }
+        synchronized (lock) { scrollV += v; scrollH += h; lock.notifyAll(); }
     }
 
     void key(int code, boolean down) {
-        synchronized (lock) { keys.add(new int[] { code, down ? 1 : 0 }); lock.notify(); }
+        synchronized (lock) { keys.add(new int[] { code, down ? 1 : 0 }); lock.notifyAll(); }
     }
 
     void click(int code) { key(code, true); key(code, false); }
 
     void close() {
         running = false;
-        synchronized (lock) { lock.notify(); }
+        synchronized (lock) { lock.notifyAll(); }
         Socket s = socket;
         if (s != null) try { s.close(); } catch (IOException ignored) { }
     }
@@ -75,6 +81,7 @@ final class RemoteLink {
         while (running) {
             try (Socket s = new Socket()) {
                 socket = s;
+                if (!running) break;        // closed just before the socket existed
                 s.setTcpNoDelay(true);
                 s.connect(new InetSocketAddress(host, PORT), 2500);
                 InputStream in = s.getInputStream();
@@ -83,25 +90,61 @@ final class RemoteLink {
                 if (ok != 1) { set(ok == 0 ? UNSUPPORTED : OFFLINE); sleep(ok == 0 ? 10000 : 1500); continue; }
                 s.setSoTimeout(0);
                 synchronized (lock) { dx = dy = 0; scrollV = scrollH = 0; keys.clear(); }
+                giveUpAfter(s, 6000);
+                Thread ear = new Thread(() -> listen(s), "tvcast-remote-in");
+                ear.setDaemon(true);
+                ear.start();
                 set(READY);
                 pump(new DataOutputStream(s.getOutputStream()));
             } catch (IOException e) {
                 Log.i("tvcast", "remote link: " + e);
             }
             if (!running) break;
+            if (taken) {
+                set(TAKEN);
+                synchronized (lock) { while (taken && running) try { lock.wait(); } catch (InterruptedException e) { return; } }
+                if (running) set(CONNECTING);
+                continue;
+            }
             set(OFFLINE);
             sleep(1200);
             if (running) set(CONNECTING);
         }
     }
 
+    /** The TV says something only when another phone takes over; the end of the stream means it left. */
+    private void listen(Socket s) {
+        try {
+            int b;
+            while ((b = s.getInputStream().read()) >= 0) if (b == 2) taken = true;
+        } catch (IOException ignored) { }
+        try { s.close(); } catch (IOException ignored) { }
+        synchronized (lock) { lock.notifyAll(); }   // the pump then writes, fails and reconnects
+    }
+
+    /** A TV that lost power never says goodbye: fail unanswered writes in seconds, not minutes. */
+    private static void giveUpAfter(Socket s, int ms) {
+        try (android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.fromSocket(s)) {
+            android.system.Os.setsockoptInt(fd.getFileDescriptor(), android.system.OsConstants.IPPROTO_TCP, 18 /* TCP_USER_TIMEOUT */, ms);
+        } catch (Exception e) {
+            Log.w("tvcast", "user timeout", e);
+        }
+    }
+
     private void pump(DataOutputStream out) throws IOException {
         byte[] buf = new byte[6 * 64];
         long lastSend = SystemClock.uptimeMillis();
-        while (running) {
+        while (running && !socket.isClosed()) {
             int n = 0;
             synchronized (lock) {
-                while (running && Math.abs(dx) < 1 && Math.abs(dy) < 1 && scrollV == 0 && scrollH == 0 && keys.isEmpty()) {
+                // The TV moves its pointer 60 times a second: more messages than that only cost
+                // battery. Clicks and scrolling never wait.
+                long gap;
+                while (running && keys.isEmpty() && scrollV == 0 && scrollH == 0
+                        && (gap = 8 - (SystemClock.uptimeMillis() - lastSend)) > 0) {
+                    try { lock.wait(gap); } catch (InterruptedException e) { return; }
+                }
+                while (running && !socket.isClosed() && Math.abs(dx) < 1 && Math.abs(dy) < 1 && scrollV == 0 && scrollH == 0 && keys.isEmpty()) {
                     long idle = SystemClock.uptimeMillis() - lastSend;
                     if (idle >= 2000) break;
                     try { lock.wait(2000 - idle); } catch (InterruptedException e) { return; }

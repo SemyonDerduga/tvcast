@@ -58,6 +58,17 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     private TextView title, status;
     private View dot;
     private Pad pad;
+    private long resumedAt;
+    private volatile long activeAt;
+    /** A phone left on the sofa may go to sleep. */
+    private final Runnable idleCheck = new Runnable() {
+        @Override public void run() {
+            boolean idle = SystemClock.uptimeMillis() - activeAt > 180_000;
+            if (idle) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            getWindow().getDecorView().postDelayed(this, 10_000);
+        }
+    };
     private TextView modeChip;
 
     private float dp(float v) { return v * getResources().getDisplayMetrics().density; }
@@ -83,29 +94,60 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     @Override
     protected void onResume() {
         super.onResume();
+        resumedAt = activeAt = SystemClock.uptimeMillis();
+        getWindow().getDecorView().post(idleCheck);
         connect();
-        discovery.start((name, host) -> {
-            boolean changed = !host.equals(tvHost);
-            tvName = name; tvHost = host;
-            prefs.edit().putString("name", name).putString("host", host).apply();
-            if (changed || link == null) connect();
-            render();
-        });
-        if (gyro != null) {
-            sensors.registerListener(this, gyro, SensorManager.SENSOR_DELAY_FASTEST);
-            if (gravitySensor != null) sensors.registerListener(this, gravitySensor, SensorManager.SENSOR_DELAY_GAME);
+        discovery.start(this::found);
+        listenToSensors();
+        if (wifi == null) {
+            wifi = ((android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE))
+                    .createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "tvcast");
+            wifi.setReferenceCounted(false);
         }
-        lastGyroNs = 0;
+        wifi.acquire();     // no dozing between moves: the pointer answers at once
+        render();
+    }
+
+    private void found(String name, String host) {
+        boolean changed = !host.equals(tvHost);
+        if (changed && link != null && link.state() == RemoteLink.READY) return; // another TV in the house
+        if (changed && tvHost != null && !name.equals(tvName)) {
+            // Another TV, and ours has not answered yet: give it time.
+            long wait = resumedAt + 8000 - SystemClock.uptimeMillis();
+            if (wait > 0) {
+                final long r = resumedAt;
+                getWindow().getDecorView().postDelayed(() -> { if (r == resumedAt && !isFinishing()) found(name, host); }, wait);
+                return;
+            }
+        }
+        tvName = name; tvHost = host;
+        prefs.edit().putString("name", name).putString("host", host).apply();
+        if (changed || link == null) connect();
         render();
     }
 
     @Override
     protected void onPause() {
+        resumedAt = 0;
+        getWindow().getDecorView().removeCallbacks(idleCheck);
         super.onPause();
         discovery.stop();
         sensors.unregisterListener(this);
+        if (wifi != null) wifi.release();
         if (link != null) { link.close(); link = null; }
         main.removeCallbacksAndMessages(null);
+    }
+
+    private android.net.wifi.WifiManager.WifiLock wifi;
+
+    /** The gyroscope runs only while it steers. 125 readings a second: twice the TV's refresh rate. */
+    private void listenToSensors() {
+        sensors.unregisterListener(this);
+        lastGyroNs = 0;
+        if (!gyroOn || gyro == null) return;
+        gain = gainFor(prefs.getInt("speed", 50));
+        sensors.registerListener(this, gyro, 8000);
+        if (gravitySensor != null) sensors.registerListener(this, gravitySensor, SensorManager.SENSOR_DELAY_GAME);
     }
 
     private void connect() {
@@ -117,7 +159,8 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     // ---------------------------------------------------------------- gyroscope
 
     /** Pixels per radian of turn at the default speed: about 40° sweeps a 1920-pixel screen. */
-    private float gain() { return 1500f * (float) Math.pow(2, (prefs.getInt("speed", 50) - 50) / 25f); }
+    private static float gainFor(int speed) { return 1500f * (float) Math.pow(2, (speed - 50) / 25f); }
+    private float gain = 1500f;
 
     @Override
     public void onSensorChanged(SensorEvent e) {
@@ -130,7 +173,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         long prev = lastGyroNs;
         lastGyroNs = e.timestamp;
         if (prev == 0 || !gyroOn || link == null || link.state() != RemoteLink.READY) return;
-        if (SystemClock.uptimeMillis() < gyroPausedUntil || pad.touching()) return;
+        if (SystemClock.uptimeMillis() < gyroPausedUntil || pad.steadying()) return;
         float dt = Math.min((e.timestamp - prev) / 1e9f, 0.05f);
         float wx = e.values[0], wy = e.values[1], wz = e.values[2];
         float gn = (float) Math.sqrt(gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]);
@@ -144,13 +187,32 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         float pitch = sn < 0.2f ? wx : (wx * sx + wy * sy + wz * sz) / sn;
         float sx2 = shape(yaw), sy2 = shape(pitch);
         if (sx2 == 0 && sy2 == 0) return;
-        float g = gain();
+        float g = gain;
         float mx = -sx2 * g * dt, my = -sy2 * g * dt;
+        if (!pad.letGo(mx, my)) return;
         link.move(mx, my);
         int i = histN++ % histX.length;
         histX[i] = mx; histY[i] = my; histT[i] = SystemClock.uptimeMillis();
-        if (Math.abs(mx) + Math.abs(my) > 0.5f) pointerMode = true;
+        pointed(mx, my);
+        if (Math.abs(mx) + Math.abs(my) > 1.5f) activeAt = SystemClock.uptimeMillis();     // pointing, not lying about
     }
+
+    private float netX, netY, allX, allY;
+    private long netAt;
+
+    /** After the arrows, OK means the arrows' item until the pointer really moves: a hand trembles. */
+    private void pointed(float dx, float dy) {
+        if (pointerMode) return;
+        // Mostly the last few hundred ms count: a hand also sinks slowly. But slow aiming gets there too.
+        long t = SystemClock.uptimeMillis();
+        float keep = (float) Math.exp((netAt - t) / 400.0);
+        netAt = t;
+        netX = netX * keep + dx; netY = netY * keep + dy;
+        allX += dx; allY += dy;
+        if (Math.hypot(netX, netY) >= 45 || Math.hypot(allX, allY) >= 150) pointerMode = true;
+    }
+
+    private void arrowsUsed() { pointerMode = false; netX = netY = allX = allY = 0; }
 
     /** No drift when the hand is still; small turns are slow and precise, quick swings fly. */
     private static float shape(float w) {
@@ -158,7 +220,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         final float dead = 0.025f;  // rad/s: below this the hand is still and the gyro just hums
         if (a < dead) return 0;
         float v = a - dead;
-        float boost = 0.55f + Math.min(v / 1.2f, 1f) * 0.9f;   // 0.55x when slow → 1.45x on a swing
+        float boost = 0.55f + Math.min(v / 1.5f, 1f) * 1.35f;  // 0.55x when slow → 1.9x on a swing
         return Math.copySign(v * boost, w);
     }
 
@@ -170,7 +232,9 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         long now = SystemClock.uptimeMillis();
         float ux = 0, uy = 0;
         for (int k = 0; k < histX.length; k++) if (histT[k] != 0 && now - histT[k] <= 90) { ux += histX[k]; uy += histY[k]; histT[k] = 0; }
-        if (Math.abs(ux) + Math.abs(uy) >= 1) link.move(-ux, -uy);
+        // Not more than a jolt: motion pushed into the screen's border had no effect to take back.
+        float len = (float) Math.hypot(ux, uy), k = len > 30 ? 30 / len : 1;
+        if (len >= 1) link.move(-ux * k, -uy * k);
     }
 
     // ---------------------------------------------------------------- keys
@@ -199,6 +263,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         if (tvHost == null) { sub = "Ищу телевизор в этой Wi‑Fi сети…"; c = 0x66FFFFFF; }
         else if (st == RemoteLink.READY) { sub = "Пульт подключён"; c = 0xFF34C759; }
         else if (st == RemoteLink.UNSUPPORTED) { sub = "Этот телевизор не даёт показать курсор"; c = 0xFFFF453A; }
+        else if (st == RemoteLink.TAKEN) { sub = "Пульт у другого телефона. Коснитесь, чтобы забрать"; c = 0xFFFF9F0A; }
         else if (st == RemoteLink.OFFLINE) { sub = "Нет связи. Телевизор включён?"; c = 0xFFFF9F0A; }
         else { sub = "Подключаюсь…"; c = 0xFFFF9F0A; }
         MainActivity.swapText(status, sub);
@@ -267,6 +332,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
             if (gyro == null) return;
             gyroOn = !gyroOn;
             prefs.edit().putBoolean("gyro", gyroOn).apply();
+            listenToSensors();
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             render();
         });
@@ -293,7 +359,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         speed.getProgressDrawable().setTint(ACCENT);
         speed.getThumb().setTint(Color.WHITE);
         speed.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int p, boolean u) { if (u) prefs.edit().putInt("speed", p).apply(); }
+            public void onProgressChanged(SeekBar s, int p, boolean u) { if (u) { prefs.edit().putInt("speed", p).apply(); gain = gainFor(p); } }
             public void onStartTrackingTouch(SeekBar s) { }
             public void onStopTrackingTouch(SeekBar s) { }
         });
@@ -323,15 +389,26 @@ public final class RemoteActivity extends Activity implements SensorEventListene
     private View key(int glyph, int code) {
         Glyph g = new Glyph(this, glyph);
         g.setBackground(round(CARD, dp(18)));
+        // Volume repeats from here: a key held on the TV would run on by itself if the Wi-Fi stalled.
+        final boolean volume = code == RemoteLink.KEY_VOLUMEUP || code == RemoteLink.KEY_VOLUMEDOWN;
+        final Runnable[] again = new Runnable[1];
+        again[0] = () -> { if (link != null) link.click(code); g.postDelayed(again[0], 110); };
+        g.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) { }
+            @Override public void onViewDetachedFromWindow(View v) { v.removeCallbacks(again[0]); }
+        });
         g.setOnTouchListener((v, e) -> {
             int a = e.getActionMasked();
             if (a == MotionEvent.ACTION_DOWN) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).start();
-                if (link != null) link.key(code, true);
+                activeAt = SystemClock.uptimeMillis();
+                if (volume) { if (link != null) link.click(code); v.postDelayed(again[0], 420); }
+                else if (link != null) link.key(code, true);
             } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                 v.animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(new android.view.animation.OvershootInterpolator(2.4f)).start();
-                if (link != null) link.key(code, false);
+                if (volume) v.removeCallbacks(again[0]);
+                else if (link != null) link.key(code, false);
             }
             return true;
         });
@@ -384,39 +461,44 @@ public final class RemoteActivity extends Activity implements SensorEventListene
      * tap an arrow to step, hold it to repeat. OK clicks where the pointer is if the pointer was
      * moved last, and presses the TV's OK if the arrows were used last (as on LG remotes).
      * Anywhere, a slide is a trackpad (even one that starts on an arrow), two fingers scroll, a
-     * two-finger tap is a right click, and a tap outside the ring clicks. Press and hold outside
-     * the ring, then slide, to drag. While a finger is down the gyroscope rests, and the little
-     * jolt just before the finger landed is taken back, so a tap never knocks the pointer away.
+     * two-finger tap is a right click, and a tap outside the ring clicks. Press and hold (outside
+     * the ring, or OK) holds the TV's button down: then turn the phone or slide to drag, as with
+     * the wheel of an LG remote. The gyroscope rests only for the moment a tap takes and while the
+     * finger is sliding, and the little jolt just before the finger landed is taken back, so a tap
+     * never knocks the pointer away.
      */
     final class Pad extends View {
+        static final int HOLD = 380;    // ms: shorter is a tap
         static final int FREE = 0, OK = 1, UP = 2, RIGHT = 3, DOWN = 4, LEFT = 5;
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint hint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final RectF r = new RectF();
-        private boolean live, down, moved, dragging, twoFinger, repeating;
+        private boolean live, down, moved, dragging, twoFinger, repeating, lifted;
         private int zone = FREE;
         private float lx, ly, sx, sy, scrollAcc;
-        private long downAt;
+        private int heldKey;
         private float ripple = 0, rx, ry;
         private float zonePress = 0;
         private ValueAnimator rippleAnim, pressAnim;
         private final Runnable hold = () -> {
             if (!down || moved || twoFinger || link == null) return;
-            if (zone == FREE) {
+            if (zone == FREE || zone == OK) {
                 dragging = true;
-                link.key(RemoteLink.BTN_LEFT, true);
+                gripX = gripY = 0; gripped = true;
+                heldKey = zone == FREE || pointerMode ? RemoteLink.BTN_LEFT : RemoteLink.KEY_SELECT;
+                link.key(heldKey, true);
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 invalidate();
-            } else if (zone != OK) {
+            } else {
                 repeating = true;
                 this.repeat.run();
             }
         };
         private final Runnable repeat = new Runnable() {
             @Override public void run() {
-                if (!down || moved || !repeating || link == null) return;
+                if (!down || moved || !repeating || link == null || zone == FREE || zone == OK) return;
                 link.click(keyOf(zone));
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 postDelayed(this, 110);
@@ -432,7 +514,23 @@ public final class RemoteActivity extends Activity implements SensorEventListene
             label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         }
 
-        boolean touching() { return down; }
+        private long slidAt;
+        private boolean gripped;
+        private float gripX, gripY;
+
+        /** A tap may be in progress, or the finger is steering: the gyroscope must not. */
+        boolean steadying() {
+            return down && (moved ? SystemClock.uptimeMillis() - slidAt < 150 : !dragging && !repeating);
+        }
+
+        /** Holding still is a long press: the hand's tremble must not turn it into a drag. */
+        boolean letGo(float mx, float my) {
+            if (!down || !gripped) return true;
+            gripX += mx; gripY += my;
+            if (Math.hypot(gripX, gripY) < 24) return false;
+            gripped = false;
+            return true;
+        }
 
         void setLive(boolean l) { if (live != l) { live = l; invalidate(); } }
 
@@ -463,25 +561,37 @@ public final class RemoteActivity extends Activity implements SensorEventListene
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
-            // Generous: a thumb tapping a hand-held phone rolls a few millimetres.
-            float slop = dp(14);
+            // Generous: a thumb tapping a hand-held phone rolls a few millimetres, most of all in
+            // the first moment, and a tap taken for a slide is a click that never happened.
+            float slop = dp(e.getEventTime() - e.getDownTime() < 180 ? 24 : 14);
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    down = true; moved = false; dragging = false; twoFinger = false; repeating = false;
-                    lx = sx = e.getX(); ly = sy = e.getY(); downAt = SystemClock.uptimeMillis(); scrollAcc = 0;
+                    activeAt = SystemClock.uptimeMillis();
+                    down = true; moved = false; dragging = false; twoFinger = false; repeating = false; lifted = false;
+                    lx = sx = e.getX(); ly = sy = e.getY(); scrollAcc = 0;
                     zone = zoneAt(sx, sy);
                     undoJolt();
+                    if (link != null) link.takeBack();
                     if (zone != FREE) { animatePress(1f); performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); }
-                    postDelayed(hold, zone == FREE ? 500 : 380);
+                    gripped = false; slidAt = 0;
+                    postDelayed(hold, HOLD);
                     invalidate();
                     return true;
                 case MotionEvent.ACTION_POINTER_DOWN:
                     twoFinger = true;
                     removeCallbacks(hold);
+                    removeCallbacks(repeat);
+                    if (repeating) { repeating = false; arrowsUsed(); moved = true; }   // a palm: not a two-finger tap
                     if (zone != FREE) { zone = FREE; animatePress(0f); }
+                    lifted = false;
                     lx = avgX(e); ly = avgY(e);
                     return true;
+                case MotionEvent.ACTION_POINTER_UP:
+                    // One finger of two has left: the other one's position is not a movement.
+                    lifted = true;
+                    return true;
                 case MotionEvent.ACTION_MOVE: {
+                    if (lifted) return true;
                     float x = twoFinger ? avgX(e) : e.getX(), y = twoFinger ? avgY(e) : e.getY();
                     if (!moved && !repeating && Math.hypot(e.getX() - sx, e.getY() - sy) > slop) {
                         moved = true;
@@ -490,7 +600,9 @@ public final class RemoteActivity extends Activity implements SensorEventListene
                     }
                     float ddx = x - lx, ddy = y - ly;
                     lx = x; ly = y;
+                    if (dragging && Math.hypot(ddx, ddy) > dp(0.7f)) gripped = false;
                     if (!moved || link == null) return true;
+                    if (Math.hypot(ddx, ddy) > dp(0.7f)) slidAt = SystemClock.uptimeMillis();
                     if (twoFinger) {
                         // A wheel notch per ~22dp of two-finger travel, natural direction like a Mac.
                         scrollAcc += ddy / dp(22);
@@ -500,7 +612,7 @@ public final class RemoteActivity extends Activity implements SensorEventListene
                         float k = 2.2f * (1 + Math.min((float) Math.hypot(ddx, ddy) / dp(10), 2f));
                         float d = getResources().getDisplayMetrics().density;
                         link.move(ddx * k / d, ddy * k / d);
-                        pointerMode = true;
+                        pointed(ddx * k / d, ddy * k / d);
                     }
                     return true;
                 }
@@ -508,9 +620,8 @@ public final class RemoteActivity extends Activity implements SensorEventListene
                 case MotionEvent.ACTION_CANCEL: {
                     removeCallbacks(hold);
                     removeCallbacks(repeat);
-                    boolean tap = !moved && !dragging && !repeating && e.getActionMasked() == MotionEvent.ACTION_UP
-                            && SystemClock.uptimeMillis() - downAt < 600;
-                    if (dragging && link != null) link.key(RemoteLink.BTN_LEFT, false);
+                    boolean tap = !moved && !dragging && !repeating && e.getActionMasked() == MotionEvent.ACTION_UP;
+                    if (dragging && link != null) link.key(heldKey, false);
                     if (tap && link != null) {
                         if (twoFinger) {
                             link.click(RemoteLink.BTN_RIGHT);
@@ -522,11 +633,11 @@ public final class RemoteActivity extends Activity implements SensorEventListene
                             link.click(pointerMode ? RemoteLink.BTN_LEFT : RemoteLink.KEY_SELECT);
                         } else {
                             link.click(keyOf(zone));
-                            pointerMode = false;
+                            arrowsUsed();
                         }
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                     }
-                    if (repeating) pointerMode = false;
+                    if (repeating) arrowsUsed();
                     if (zone != FREE) animatePress(0f);
                     down = false; dragging = false; repeating = false;
                     gyroPausedUntil = SystemClock.uptimeMillis() + 160;

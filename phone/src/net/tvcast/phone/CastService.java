@@ -70,11 +70,12 @@ public final class CastService extends Service {
     private MediaProjection projection;
     private VirtualDisplay display;
     private HandlerThread videoThread;
-    private Handler video;
-    private Video enc;
-    private Link link;
+    private volatile Handler video;
+    private volatile Video enc;
+    private volatile Link link;
     private Thread audioThread;
-    private volatile boolean stopping;
+    /** Which cast this is. Threads of an earlier one notice the change and leave this one alone. */
+    private volatile int session;
     private DisplayManager.DisplayListener rotation;
 
     @Override public IBinder onBind(Intent i) { return null; }
@@ -87,63 +88,78 @@ public final class CastService extends Service {
             return START_NOT_STICKY;
         }
         if (state != IDLE) shutdown(false);
-        stopping = false;
+        final int me = ++session;
         tvName = intent.getStringExtra("name");
         final String host = intent.getStringExtra("host");
         final boolean withAudio = intent.getBooleanExtra("audio", true);
         startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         projection = mpm.getMediaProjection(intent.getIntExtra("code", 0), (Intent) intent.getParcelableExtra("data"));
-        if (projection == null) { fail("Android не дал доступ к экрану"); return START_NOT_STICKY; }
+        if (projection == null) { fail(me, "Android не дал доступ к экрану"); return START_NOT_STICKY; }
         videoThread = new HandlerThread("tvcast-video", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
         videoThread.start();
         video = new Handler(videoThread.getLooper());
         projection.registerCallback(new MediaProjection.Callback() {
-            @Override public void onStop() { main.post(() -> shutdown()); }
+            @Override public void onStop() { main.post(() -> { if (session == me) shutdown(); }); }
         }, video);
         state = CONNECTING;
         message = "Подключаюсь…";
         announce();
+        final MediaProjection proj = projection;
+        final Handler vh = video;
         new Thread(() -> {
             try {
                 Link l = new Link(host);
-                link = l;
-                l.hello(deviceName());
-                l.volume(1f); // the TV's own remote sets the loudness
-                video.post(this::startVideo);
-                if (withAudio && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    audioThread = new Thread(this::audioLoop, "tvcast-audio");
-                    audioThread.start();
-                }
-                state = STREAMING;
-                message = "";
-                announce();
-                l.readLoop(); // returns when the link closes
+                main.post(() -> {
+                    if (session != me) { new Thread(l::close).start(); return; } // stopped while connecting
+                    link = l;
+                    l.hello(deviceName());
+                    l.volume(1f); // the TV's own remote sets the loudness
+                    vh.post(() -> startVideo(me));
+                    if (withAudio && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        audioThread = new Thread(() -> audioLoop(proj, l), "tvcast-audio");
+                        audioThread.start();
+                    }
+                    // Without it the Wi-Fi chip dozes off between frames. The low-latency kind works
+                    // only while this very app is on screen, before Android 14 there is a better one.
+                    wifi = ((android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE))
+                            .createWifiLock(Build.VERSION.SDK_INT >= 34 ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                    : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "tvcast");
+                    wifi.setReferenceCounted(false);
+                    wifi.acquire();
+                    state = STREAMING;
+                    message = "";
+                    announce();
+                });
+                l.readLoop(me); // returns when the link closes
             } catch (IOException e) {
                 Log.w(TAG, "link", e);
-                if (!stopping) fail(state == CONNECTING ? "Телевизор не отвечает. Он включён и в этой же сети?" : "Связь с телевизором потеряна");
+                fail(me, state == CONNECTING ? "Телевизор не отвечает. Он включён и в этой же сети?" : "Связь с телевизором потеряна");
             }
         }, "tvcast-link").start();
         return START_NOT_STICKY;
     }
 
-    private void fail(String text) {
-        main.post(() -> { message = text; shutdown(); });
+    private void fail(int who, String text) {
+        main.post(() -> { if (session == who) { message = text; shutdown(); } });
     }
 
     private void shutdown() { shutdown(true); }
 
     private void shutdown(boolean stopService) {
-        stopping = true;
+        session++;
         final Link l = link; link = null;
         if (l != null) new Thread(l::close).start();
         if (rotation != null) {
             ((DisplayManager) getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(rotation);
             rotation = null;
         }
-        final Video v = enc; enc = null;
-        final VirtualDisplay d = display; display = null;
-        final MediaProjection p = projection; projection = null;
+        final Video v; final VirtualDisplay d; final MediaProjection p;
+        synchronized (videoLock) {      // startVideo may be halfway through
+            v = enc; enc = null;
+            d = display; display = null;
+            p = projection; projection = null;
+        }
         final HandlerThread vt = videoThread; videoThread = null; video = null;
         Runnable release = () -> {
             if (d != null) d.release();
@@ -153,6 +169,7 @@ public final class CastService extends Service {
         };
         if (vt != null) new Handler(vt.getLooper()).post(release); else release.run();
         if (audioThread != null) { audioThread.interrupt(); audioThread = null; }
+        if (wifi != null) { wifi.release(); wifi = null; }
         state = IDLE; latencyMs = -1; fps = 0;
         announce();
         if (stopService) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
@@ -174,32 +191,75 @@ public final class CastService extends Service {
     }
 
     /** On the video thread. (Re)creates the encoder for the current orientation. */
-    private void startVideo() {
-        if (stopping || projection == null) return;
+    private void startVideo(int me) {
+        if (session != me || projection == null) return;
         int[] t = targetSize();
         if (enc != null && enc.width == t[0] && enc.height == t[1]) return;
-        Video old = enc;
+        Video old = enc, fresh;
+        if (old != null) old.retired = true; // its last frames must not land after the new stream's start
         try {
-            enc = new Video(t[0], t[1]);
+            fresh = new Video(t[0], t[1], me);
         } catch (Exception e) {
             Log.e(TAG, "encoder", e);
-            fail("Кодировщик телефона не запустился");
+            fail(me, "Кодировщик телефона не запустился");
             return;
         }
-        if (display == null) {
-            display = projection.createVirtualDisplay("tvcast", t[0], t[1], t[2],
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, enc.surface, null, video);
-            rotation = new DisplayManager.DisplayListener() {
-                public void onDisplayAdded(int id) { }
-                public void onDisplayRemoved(int id) { }
-                public void onDisplayChanged(int id) { if (id == Display.DEFAULT_DISPLAY) startVideo(); }
-            };
-            ((DisplayManager) getSystemService(DISPLAY_SERVICE)).registerDisplayListener(rotation, video);
-        } else {
-            display.resize(t[0], t[1], t[2]);
-            display.setSurface(enc.surface);
+        RuntimeException refused = null;
+        synchronized (videoLock) {
+            if (session == me && projection != null) try {
+                enc = fresh;
+                if (display == null) {
+                    display = projection.createVirtualDisplay("tvcast", t[0], t[1], t[2],
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, fresh.surface, null, video);
+                    final Handler h = video;
+                    main.post(() -> watchRotation(me, h));
+                } else {
+                    display.resize(t[0], t[1], t[2]);
+                    display.setSurface(fresh.surface);
+                }
+                fresh = null;
+            } catch (RuntimeException e) {      // the permission was withdrawn this very moment
+                refused = e;
+                enc = old;
+            }
         }
+        if (refused != null) { Log.w(TAG, "display", refused); fail(me, "Android не дал доступ к экрану"); }
+        if (fresh != null) { fresh.release(); return; } // stopped while the encoder was starting
         if (old != null) old.release();
+    }
+
+    private final Object videoLock = new Object();
+    private android.net.wifi.WifiManager.WifiLock wifi;     // main thread
+
+    private void watchRotation(int me, Handler h) {
+        if (session != me || h == null || rotation != null) return;
+        rotation = new DisplayManager.DisplayListener() {
+            public void onDisplayAdded(int id) { }
+            public void onDisplayRemoved(int id) { }
+            public void onDisplayChanged(int id) { if (id == Display.DEFAULT_DISPLAY) startVideo(me); }
+        };
+        ((DisplayManager) getSystemService(DISPLAY_SERVICE)).registerDisplayListener(rotation, h);
+        h.post(() -> startVideo(me));   // turned in the meantime?
+    }
+
+    private int encoderFailures;
+    private long encoderFailedAt;
+
+    /** On the video thread: Android took the encoder away (a camera app, say) or it broke. Start over. */
+    private void encoderLost(Video v, int me) {
+        if (session != me || enc != v) return;
+        long now = System.nanoTime() / 1_000_000;
+        encoderFailures = now - encoderFailedAt > 10_000 ? 1 : encoderFailures + 1;
+        encoderFailedAt = now;
+        if (encoderFailures > 3) { fail(me, "Кодировщик телефона остановился"); return; }
+        Handler h = video;
+        synchronized (videoLock) {
+            if (session != me || enc != v || h == null) return;
+            enc = null;
+            if (display != null) display.setSurface(null);
+        }
+        v.release();        // first: there may be only one encoder to have
+        h.postDelayed(() -> startVideo(me), encoderFailures * 200L);
     }
 
     /** One hardware encoder fed by a Surface, with its own thread pulling frames out of it. */
@@ -208,13 +268,22 @@ public final class CastService extends Service {
         final MediaCodec codec;
         final Surface surface;
         private final Thread thread;
-        private volatile boolean done;
+        private final int me;
+        private volatile boolean done, retired, paused;
+        private boolean keyWanted;
+        private long keyAskedAt;
 
-        Video(int w, int h) throws IOException {
-            width = w; height = h;
+        Video(int w, int h, int session) throws IOException {
+            width = w; height = h; me = session;
             MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
             f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            f.setInteger(MediaFormat.KEY_BIT_RATE, w * h > 1_000_000 ? 10_000_000 : 6_000_000);
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            MediaCodecInfo.CodecCapabilities caps = codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            // Generous: it is a home network, and too few bits show up as blocks on a big screen.
+            f.setInteger(MediaFormat.KEY_BIT_RATE, caps.getVideoCapabilities().getBitrateRange()
+                    .clamp(w * h > 1_000_000 ? 24_000_000 : 14_000_000));
+            // And a floor under the quality of every block, as on the Mac, where the phone can do it.
+            if (Build.VERSION.SDK_INT >= 31 && caps.isFeatureSupported("qp-bounds")) f.setInteger("video-qp-max", 30);
             f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             f.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
             f.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, 60f);
@@ -222,22 +291,65 @@ public final class CastService extends Service {
             f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);      // B-frames would add a frame of delay
             // Baseline = CAVLC, which lets the TV push each frame out of its decoder at once.
             f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            f.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41);
+            f.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42); // 1080p at 60
             // Fallback for encoders that ignore Baseline: on a still screen, resend the picture so
             // the TV (which then cannot nudge its decoder) still catches up within 100 ms.
             f.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000);
             f.setInteger(MediaFormat.KEY_PRIORITY, 0);          // real time
             f.setInteger("low-latency", 1);                      // KEY_LOW_LATENCY on Android 11+
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            surface = codec.createInputSurface();
-            codec.start();
+            Surface in = null;
+            try {
+                try {
+                    codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                } catch (Exception e) {
+                    // A picky encoder: let it choose profile, level and quality by itself.
+                    Log.w(TAG, "encoder refused the full setup", e);
+                    codec.reset();
+                    for (String k : new String[]{MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, "video-qp-max"}) if (f.containsKey(k)) f.removeKey(k);
+                    codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                }
+                in = codec.createInputSurface();
+                codec.start();
+            } catch (RuntimeException e) {
+                codec.release();
+                if (in != null) in.release();
+                throw e;
+            }
+            surface = in;
             thread = new Thread(this::drain, "tvcast-encoder");
             thread.setPriority(Thread.MAX_PRIORITY);
             thread.start();
         }
 
-        void requestKey() {
+        /** Any thread. Answered by the next frame; see keepAsking for a still screen. */
+        synchronized void requestKey() {
+            if (paused) { paused = false; attach(true); }
+            if (keyWanted) return;
+            keyWanted = true;
+            askForKey();
+        }
+
+        /** The TV does not show the picture now: stop drawing and encoding it, to spare the battery. */
+        synchronized void pause() {
+            if (paused || retired) return;
+            paused = true;
+            attach(false);
+        }
+
+        /** Detaches the screen from the encoder, and attaches it (again), which draws it once more. */
+        private void attach(boolean on) {
+            Handler h = video;
+            if (h != null) h.post(() -> {
+                synchronized (videoLock) {
+                    if (enc != this || display == null) return;
+                    display.setSurface(null);
+                    if (on) display.setSurface(surface);
+                }
+            });
+        }
+
+        private void askForKey() {
+            keyAskedAt = System.nanoTime();
             try {
                 Bundle b = new Bundle();
                 b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
@@ -245,14 +357,34 @@ public final class CastService extends Service {
             } catch (Exception ignored) { }
         }
 
+        /**
+         * On a still screen Android stops feeding the encoder, so a key frame asked for never comes:
+         * re-attaching the surface makes it draw the screen once more.
+         */
+        private synchronized void keepAsking() {
+            if (paused || !keyWanted || System.nanoTime() - keyAskedAt < 250_000_000L) return;
+            askForKey();
+            attach(true);
+        }
+
         private void drain() {
+            try {
+                drainLoop();
+            } catch (Exception e) {
+                if (done) return;
+                Log.w(TAG, "encoder lost", e);
+                Handler h = video;
+                if (h != null) h.post(() -> encoderLost(this, me));
+            }
+        }
+
+        private void drainLoop() {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             int frames = 0;
             long since = System.nanoTime();
             while (!done) {
-                int idx;
-                try { idx = codec.dequeueOutputBuffer(info, 50_000); } catch (Exception e) { break; }
-                Link l = link;
+                int idx = codec.dequeueOutputBuffer(info, 50_000);
+                Link l = retired ? null : link;
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat f = codec.getOutputFormat();
                     ByteBuffer sps = f.getByteBuffer("csd-0"), pps = f.getByteBuffer("csd-1");
@@ -262,17 +394,21 @@ public final class CastService extends Service {
                     if (!config && info.size > 0 && l != null) {
                         ByteBuffer out = codec.getOutputBuffer(idx);
                         boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                        if (key) synchronized (this) { keyWanted = false; }
                         // Surface timestamps are System.nanoTime() based: turn them into wall-clock µs.
                         long capturedUs = System.currentTimeMillis() * 1000 - (System.nanoTime() / 1000 - info.presentationTimeUs);
                         out.position(info.offset).limit(info.offset + info.size);
                         if (l.frame(key, capturedUs, out)) frames++;
-                        else requestKey(); // the link was busy and a frame was skipped: resync
                     }
-                    try { codec.releaseOutputBuffer(idx, false); } catch (Exception e) { break; }
+                    codec.releaseOutputBuffer(idx, false);
                 }
+                // A frame was skipped: resync, but only once the network can take a key frame again.
+                if (l != null && !paused && l.readyForKey()) requestKey();
+                keepAsking();
                 long now = System.nanoTime();
                 if (now - since >= 1_000_000_000L) {
-                    fps = frames; frames = 0; since = now;
+                    if (!retired) fps = frames;
+                    frames = 0; since = now;
                     if (l != null) l.ping();
                     announce();
                 }
@@ -281,7 +417,7 @@ public final class CastService extends Service {
 
         void release() {
             done = true;
-            try { thread.join(500); } catch (InterruptedException ignored) { }
+            if (Thread.currentThread() != thread) try { thread.join(500); } catch (InterruptedException ignored) { }
             try { codec.stop(); } catch (Exception ignored) { }
             codec.release();
             surface.release();
@@ -290,11 +426,9 @@ public final class CastService extends Service {
 
     // ---------------------------------------------------------------- audio
 
-    private void audioLoop() {
+    private void audioLoop(MediaProjection p, Link l) {
         AudioRecord rec = null;
         try {
-            MediaProjection p = projection;
-            if (p == null) return;
             AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(p)
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -306,15 +440,18 @@ public final class CastService extends Service {
             rec = new AudioRecord.Builder().setAudioFormat(fmt).setBufferSizeInBytes(Math.max(min, 7680))
                     .setAudioPlaybackCaptureConfig(cfg).build();
             rec.startRecording();
-            Link l = link;
-            if (l != null) l.audioConfig(48000, 2);
+            l.audioConfig(48000, 2);
             byte[] buf = new byte[1920]; // 10 ms
-            while (!stopping && !Thread.currentThread().isInterrupted()) {
+            int silent = 0;
+            while (link == l && !Thread.currentThread().isInterrupted()) {
                 int n = rec.read(buf, 0, buf.length);
-                if (n <= 0) continue;
-                l = link;
-                if (l == null) break;
-                l.audio(buf, n);
+                if (n < 0) break;
+                if (n == 0) continue;
+                // Nothing is playing: after a second of pure silence stop sending it, and let the radio rest.
+                boolean quiet = true;
+                for (int i = 0; i < n && quiet; i++) quiet = buf[i] == 0;
+                silent = quiet ? silent + 1 : 0;
+                if (silent <= 100) l.audio(buf, n);
             }
         } catch (Exception e) {
             Log.w(TAG, "audio", e);
@@ -326,9 +463,9 @@ public final class CastService extends Service {
     // ---------------------------------------------------------------- link
 
     /**
-     * The TCP link. A writer thread sends messages in order; video waits at most two frames deep
-     * (older frames are dropped and the encoder resyncs), so a slow moment on Wi-Fi never turns
-     * into a growing delay.
+     * The TCP link. A writer thread sends messages in order; video waits at most two frames deep.
+     * When the network is behind, frames are skipped, and nothing but a key frame may follow a
+     * skipped one (the TV would build on a picture it never got, and show blocks).
      */
     private final class Link {
         private final Socket socket;
@@ -338,13 +475,21 @@ public final class CastService extends Service {
         private final AtomicInteger pendingVideo = new AtomicInteger();
         private final Thread writer;
         private double bestRtt = 1e9, offsetUs;
+        private boolean awaitingKey;    // encoder thread only
 
         Link(String host) throws IOException {
             socket = new Socket();
             socket.setTcpNoDelay(true);
-            socket.setSendBufferSize(96 << 10);
+            socket.setSendBufferSize(192 << 10);
             socket.setTrafficClass(0xB8); // DSCP EF: Wi-Fi gives it the voice/video queue
-            socket.connect(new InetSocketAddress(host, PORT), 3000);
+            try {
+                socket.connect(new InetSocketAddress(host, PORT), 3000);
+            } catch (IOException e) {
+                socket.close();
+                throw e;
+            }
+            // The TV answers a ping every second; it may be busy opening its screen for a few.
+            socket.setSoTimeout(12000);
             out = socket.getOutputStream();
             in = new DataInputStream(socket.getInputStream());
             writer = new Thread(this::writeLoop, "tvcast-writer");
@@ -376,10 +521,16 @@ public final class CastService extends Service {
             byte[] m = message(1, 4 + sps.remaining() + pps.remaining());
             ByteBuffer.wrap(m, 5, m.length - 5).putShort((short) w).putShort((short) h).put(sps.duplicate()).put(pps.duplicate());
             queue.add(m);
+            awaitingKey = true;
         }
 
+        /** Something was skipped, and there is room again for the key frame that repairs it. */
+        boolean readyForKey() { return awaitingKey && pendingVideo.get() < 2; }
+
         boolean frame(boolean key, long capturedUs, ByteBuffer data) {
-            if (!key && pendingVideo.get() >= 2) return false;
+            if (pendingVideo.get() >= 2) { awaitingKey = true; return false; }
+            if (awaitingKey && !key) return false;
+            awaitingKey = false;
             byte[] m = message(2, 9 + data.remaining());
             m[5] = (byte) (key ? 1 : 0);
             ByteBuffer.wrap(m, 6, 8).putLong(capturedUs);
@@ -417,10 +568,11 @@ public final class CastService extends Service {
                     if (m[0] == 2) pendingVideo.decrementAndGet();
                 }
             } catch (Exception ignored) {
+                try { socket.close(); } catch (IOException e) { }   // wakes the reader, which reports it
             }
         }
 
-        void readLoop() throws IOException {
+        void readLoop(int me) throws IOException {
             byte[] buf = new byte[64];
             while (true) {
                 int type = in.readUnsignedByte();
@@ -450,9 +602,13 @@ public final class CastService extends Service {
                         if (v != null) v.requestKey();
                         break;
                     }
+                    case 20: { // the picture is not on the TV's screen: the next key request ends this
+                        Video v = enc;
+                        if (v != null) v.pause();
+                        break;
+                    }
                     case 13: // another device took over the TV
-                        fail("Телевизор переключился на другое устройство");
-                        stopping = true;
+                        fail(me, "Телевизор переключился на другое устройство");
                         return;
                     default:
                         break;

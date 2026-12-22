@@ -335,11 +335,14 @@ public final class MainActivity extends Activity {
 
     /** Sets text with a short dissolve when its meaning changes (not for ticking numbers). */
     static void swapText(TextView t, String s) {
+        // What it is turning into, if a dissolve is under way: that is what the new text replaces.
+        if (s.equals(t.getTag())) return;
         CharSequence old = t.getText();
-        if (s.contentEquals(old)) return;
+        if (t.getTag() == null && s.contentEquals(old)) return;
+        t.setTag(s);
         boolean ticking = old.toString().replaceAll("[0-9]", "").equals(s.replaceAll("[0-9]", ""));
-        if (ticking || old.length() == 0) { t.setText(s); return; }
-        t.animate().cancel();
+        t.animate().setListener(null).cancel();
+        if (ticking || old.length() == 0 || s.contentEquals(old)) { t.setText(s); t.setAlpha(1f); t.setTranslationY(0); return; }
         t.animate().alpha(0f).translationY(-t.getResources().getDisplayMetrics().density * 4).setDuration(110)
                 .setInterpolator(new DecelerateInterpolator()).withEndAction(() -> {
                     t.setText(s);
@@ -371,6 +374,7 @@ public final class MainActivity extends Activity {
         private long burstAt = -1;        // when ON began: one ring of light rolls out
         private ValueAnimator morphAnim, pressAnim;
         private final long born = System.currentTimeMillis();
+        private long since = born;        // when this look began (or came back on screen)
 
         CastButton(Context c) {
             super(c);
@@ -383,6 +387,7 @@ public final class MainActivity extends Activity {
             if (m == mode) return;
             from = mode;
             mode = m;
+            since = System.currentTimeMillis();
             if (m == ON) burstAt = System.currentTimeMillis();
             setEnabled(m != BUSY);
             if (morphAnim != null) morphAnim.cancel();
@@ -392,6 +397,11 @@ public final class MainActivity extends Activity {
             morphAnim.addUpdateListener(v -> { morph = (float) v.getAnimatedValue(); invalidate(); });
             morphAnim.start();
             if (m == ON || m == READY) performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM);
+        }
+
+        @Override protected void onWindowVisibilityChanged(int v) {
+            super.onWindowVisibilityChanged(v);
+            if (v == VISIBLE) { since = System.currentTimeMillis(); invalidate(); }
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
@@ -440,6 +450,7 @@ public final class MainActivity extends Activity {
             long now = System.currentTimeMillis();
             float t = (now - born) / 1000f;
             float on = mode == ON ? morph : from == ON ? 1 - morph : 0;      // how "on air" it looks
+            float fade = Math.max(0, Math.min(1, (6000 - (now - since)) / 1000f));   // rings and halo come to rest
             float spin = (mode == BUSY || mode == SEARCHING ? morph : 0) + (from == BUSY || from == SEARCHING ? 1 - morph : 0);
             c.save();
             c.scale(press, press, cx, cy);
@@ -447,7 +458,7 @@ public final class MainActivity extends Activity {
             // Ready: a slow breathing halo invites a tap.
             float ready = mode == READY ? morph : from == READY ? 1 - morph : 0;
             if (ready > 0) {
-                float b = 0.5f + 0.5f * (float) Math.sin(t * 2.2f);
+                float b = 0.5f + 0.5f * fade * (float) Math.sin(t * 2.2f);
                 p.setStyle(Paint.Style.FILL);
                 p.setColor(Color.argb((int) (ready * (28 + 30 * b)), 0x6D, 0x4A, 0xFF));
                 c.drawCircle(cx, cy, r * (1.06f + 0.05f * b), p);
@@ -458,7 +469,7 @@ public final class MainActivity extends Activity {
                 p.setStrokeWidth(r * 0.05f);
                 for (int i = 0; i < 2; i++) {
                     float k = ((t * 0.55f) + i * 0.5f) % 1f;
-                    p.setColor(Color.argb((int) (110 * (1 - k) * on), 0x6D, 0x4A, 0xFF));
+                    p.setColor(Color.argb((int) (110 * (1 - k) * on * fade), 0x6D, 0x4A, 0xFF));
                     c.drawCircle(cx, cy, r * (1.0f + k * 0.24f), p);
                 }
                 float bk = burstAt < 0 ? 1 : (now - burstAt) / 700f;
@@ -504,7 +515,10 @@ public final class MainActivity extends Activity {
             label.setColor(Color.argb((int) (Color.alpha(lc) * morph), Color.red(lc), Color.green(lc), Color.blue(lc)));
             c.drawText(textOf(mode), cx, ly + r * 0.08f * (1 - morph), label);
             c.restore();
-            postInvalidateOnAnimation();
+            // Keep moving only while something moves. While casting this screen may be on the TV:
+            // endless rings would mean 60 encoded frames a second of an otherwise still picture.
+            boolean calm = morph >= 1 && now - since > 6000;
+            if (mode == BUSY || mode == SEARCHING || !calm) postInvalidateOnAnimation();
         }
     }
 }

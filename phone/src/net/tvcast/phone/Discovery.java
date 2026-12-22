@@ -20,7 +20,11 @@ final class Discovery {
     private final WifiManager.MulticastLock lock;
     private final Handler main = new Handler(Looper.getMainLooper());
     private NsdManager.DiscoveryListener listener;
+    // Main thread only. Android resolves one service at a time and announces each only once, so the
+    // ones found meanwhile wait here. `run` tells late answers of a stopped search from current ones.
+    private final java.util.ArrayDeque<NsdServiceInfo> found = new java.util.ArrayDeque<>();
     private boolean resolving;
+    private int run;
 
     Discovery(Context ctx) {
         nsd = (NsdManager) ctx.getSystemService(Context.NSD_SERVICE);
@@ -29,8 +33,10 @@ final class Discovery {
         lock.setReferenceCounted(false);
     }
 
+    /** Main thread. */
     void start(final Callback cb) {
         stop();
+        final int me = run;
         lock.acquire();
         listener = new NsdManager.DiscoveryListener() {
             public void onStartDiscoveryFailed(String t, int e) { Log.w(TAG, "discovery failed " + e); }
@@ -39,18 +45,7 @@ final class Discovery {
             public void onDiscoveryStopped(String t) { }
             public void onServiceLost(NsdServiceInfo i) { }
             public void onServiceFound(NsdServiceInfo i) {
-                if (resolving) return;
-                resolving = true;
-                nsd.resolveService(i, new NsdManager.ResolveListener() {
-                    public void onResolveFailed(NsdServiceInfo s, int e) { resolving = false; }
-                    public void onServiceResolved(NsdServiceInfo s) {
-                        resolving = false;
-                        InetAddress a = s.getHost();
-                        if (a == null || !(a instanceof Inet4Address)) return;
-                        final String name = s.getServiceName(), host = a.getHostAddress();
-                        main.post(() -> cb.onFound(name, host));
-                    }
-                });
+                main.post(() -> { if (run == me) { found.add(i); next(me, cb, 3); } });
             }
         };
         try {
@@ -61,7 +56,35 @@ final class Discovery {
         }
     }
 
+    private void next(int me, Callback cb, int tries) {
+        if (run != me || resolving || found.isEmpty()) return;
+        resolving = true;
+        nsd.resolveService(found.peek(), new NsdManager.ResolveListener() {
+            public void onResolveFailed(NsdServiceInfo s, int e) {
+                main.postDelayed(() -> {
+                    if (run != me) return;
+                    resolving = false;
+                    if (tries <= 1) found.poll();
+                    next(me, cb, tries <= 1 ? 3 : tries - 1);
+                }, 400);
+            }
+            public void onServiceResolved(NsdServiceInfo s) {
+                InetAddress a = s.getHost();
+                main.post(() -> {
+                    if (run != me) return;
+                    resolving = false;
+                    found.poll();
+                    if (a instanceof Inet4Address) cb.onFound(s.getServiceName(), a.getHostAddress());
+                    if (run == me) next(me, cb, 3);
+                });
+            }
+        });
+    }
+
     void stop() {
+        run++;
+        found.clear();
+        resolving = false;
         if (listener != null) {
             try { nsd.stopServiceDiscovery(listener); } catch (Exception ignored) { }
             listener = null;
