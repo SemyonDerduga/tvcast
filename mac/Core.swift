@@ -119,6 +119,7 @@ final class Link {
     /// The TV switched to another sender (a phone, another Mac).
     var onTaken: ((_ tvOff: Bool) -> Void)?
     var onHidden: (() -> Void)?
+    var onDecoded: ((_ frames: Int, _ decodeMs: Double, _ rttMs: Double) -> Void)?
     /// The TV's own volume (0...1) and mute, sent on connect and whenever its remote changes them.
     var onTVVolume: ((Float, Bool) -> Void)?
     var lastRTTms: Double = -1
@@ -273,6 +274,7 @@ final class Link {
                     latencyMs = (i64(4) / n - clockOffsetUs) / 1000
                     decodeMs = Double(u64(12)) / n / 1000
                     latencyMaxMs = (i64(20) - clockOffsetUs) / 1000
+                    onDecoded?(Int(n), decodeMs, lastRTTms)
                 }
             case 19 where len == 20:
                 let n = Double(body[0..<4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
@@ -1092,14 +1094,19 @@ final class Session {
 
     private static let lastHostKey = "tvcast.lastHost", lastNameKey = "tvcast.lastName"
 
-    init() {
+    private let explicitHost: String?
+
+    init(host: String? = nil) {
+        explicitHost = host
         // As with AirPlay, sleep ends the cast. Otherwise a Mac waking for a moment at night would
         // connect again.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.running else { return }
             self.stop()
         }
-        if let h = UserDefaults.standard.string(forKey: Session.lastHostKey) {
+        if let host {
+            tv = TVInfo(name: host, host: host)
+        } else if let h = UserDefaults.standard.string(forKey: Session.lastHostKey) {
             tv = TVInfo(name: UserDefaults.standard.string(forKey: Session.lastNameKey) ?? "Телевизор", host: h)
         }
     }
@@ -1117,6 +1124,7 @@ final class Session {
 
     private func remember(_ t: TVInfo) {
         tv = t
+        guard explicitHost == nil else { return }
         UserDefaults.standard.set(t.host, forKey: Session.lastHostKey)
         UserDefaults.standard.set(t.name, forKey: Session.lastNameKey)
         onTV?(t)
@@ -1183,10 +1191,11 @@ final class Session {
             return
         }
         let cached = tv
+        let allowDiscovery = explicitHost == nil
         DispatchQueue.global(qos: .userInitiated).async {
             var info = cached
             var l = info.flatMap { Link(host: $0.host, timeout: 1.5) }
-            if l == nil, let found = TVDiscovery.find(timeout: 4) {
+            if l == nil, allowDiscovery, let found = TVDiscovery.find(timeout: 4) {
                 info = found
                 l = Link(host: found.host)
             }

@@ -10,7 +10,7 @@ IDENTITY="${TVCAST_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | a
 IDENTITY="${IDENTITY:--}"
 
 mkdir -p "$OUT"
-swiftc "${SDKFLAGS[@]}" Core.swift cli/main.swift -o "$OUT/tvcast-cli"
+swiftc "${SDKFLAGS[@]}" Core.swift cli/*.swift -o "$OUT/tvcast-cli"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

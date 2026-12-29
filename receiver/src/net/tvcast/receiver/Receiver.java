@@ -161,6 +161,7 @@ final class Receiver {
     private volatile boolean needKey = true;
     private long lastRecover;
     private volatile boolean firstFrame;
+    private volatile boolean smooth;
     private long lastKeyRequest;
     private final java.util.concurrent.ScheduledExecutorService keyTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean keyTimerSet = new java.util.concurrent.atomic.AtomicBoolean();
@@ -169,7 +170,17 @@ final class Receiver {
     private long statCount, statE2E, statDecode, statMax, statSince;
     private boolean muted;
 
-    private Receiver(Context ctx) { this.ctx = ctx; }
+    private Receiver(Context ctx) {
+        this.ctx = ctx;
+        smooth = ctx.getSharedPreferences("playback", 0).getBoolean("smooth", false);
+    }
+
+    boolean smoothVideo() { return smooth; }
+
+    void toggleSmooth() {
+        smooth = !smooth;
+        ctx.getSharedPreferences("playback", 0).edit().putBoolean("smooth", smooth).apply();
+    }
 
     /** The screen (re)opened. During a cast it is told so at once: the callbacks it missed don't repeat. */
     void setListener(Listener l) {
@@ -344,9 +355,14 @@ final class Receiver {
             // Senders ping every second; one that has gone silent has left the network.
             s.setSoTimeout(15000);
             // Keeps the Wi-Fi chip from dozing between frames.
-            wifi = ((android.net.wifi.WifiManager) ctx.getSystemService(Context.WIFI_SERVICE))
-                    .createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "tvcast");
-            wifi.acquire();
+            android.net.wifi.WifiManager wm = ctx.getSystemService(android.net.wifi.WifiManager.class);
+            if (wm != null) {
+                int mode = android.os.Build.VERSION.SDK_INT >= 29
+                        ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifi = wm.createWifiLock(mode, "tvcast");
+                wifi.acquire();
+            }
             // Bring the screen to the front whatever the TV is showing (Home, another app, or nothing).
             firstFrame = false;
             // Unless the viewer had left the cast for something else before the link broke.
@@ -369,7 +385,7 @@ final class Receiver {
             live = true;
             Listener cur = listener;
             if (cur != null) { cur.onStreaming(true); cur.onPeer(name); }
-            status("Подключено");
+            Log.i(TAG, "Подключено");
             lastSetIndex = -1;
             reportTvVolume(true);   // the sender adopts the TV's current level
             watchTvVolume(true);
@@ -420,7 +436,7 @@ final class Receiver {
             endedHidden = hidden || shown && surface == null;
             live = false;
             outStream = null;
-            if (wifi != null) wifi.release();
+            if (wifi != null && wifi.isHeld()) wifi.release();
             watchTvVolume(false);
             releaseDecoder();
             if (audio != null) { audio.release(); audio = null; }
@@ -488,9 +504,11 @@ final class Receiver {
             f.setInteger(MediaFormat.KEY_PRIORITY, 0);
             f.setInteger("low-latency", 1);                 // KEY_LOW_LATENCY on Android 11+
             f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 << 20);
-            nudge.configure(csd);
-            Log.i(TAG, "decoder: sps rewritten=" + (cfg != csd) + ", nudge=" + nudge.ready());
             c = MediaCodec.createDecoderByType(mime);
+            // On the Xiaomi Stick 4K the extra AVC pictures saturate the hardware at 1080p60.
+            boolean stick4k = "MiTV-AYFR0".equals(android.os.Build.MODEL) && c.getName().startsWith("OMX.amlogic.");
+            nudge.configure(csd, !stick4k && !hevc);
+            Log.i(TAG, "decoder " + c.getName() + ": sps rewritten=" + (cfg != csd) + ", nudge=" + nudge.ready());
             c.configure(f, surf, null, 0);
             c.start();
             decoder = c;
@@ -604,6 +622,8 @@ final class Receiver {
     private void drain(MediaCodec c) {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long lastRendered = 0;
+        long offset = Long.MAX_VALUE;
         while (decoder == c) {
             try {
                 int idx = c.dequeueOutputBuffer(info, 50000);
@@ -620,17 +640,32 @@ final class Receiver {
                         continue;
                     }
                     queuedAt.headMap(pts).clear();
-                    boolean behind = queuedAt.size() > 3; // this frame + more than 2 newer ones
-                    // Show it at the next refresh. (Passing just "true" would hand SurfaceFlinger the
-                    // Mac's wall-clock stamp, which it rejects as implausible.)
+                    long now = System.nanoTime();
+                    // Convert the sender's clock to local monotonic time using the earliest
+                    // arrival. Keep presentation timestamps evenly spaced across Wi-Fi bursts.
+                    long target = now;
+                    if (smooth) {
+                        long sample = now - pts * 1000L;
+                        if (sample < offset || sample - offset > 500_000_000L) offset = sample;
+                        target = pts * 1000L + offset + 90_000_000L;
+                    } else {
+                        offset = Long.MAX_VALUE;
+                    }
+                    // A decoder can have a permanent pipeline of three or more frames. Never
+                    // discard every output just because the next pictures are already queued.
+                    boolean behind = target <= now && queuedAt.size() > 3 && now - lastRendered < 15_000_000L;
+                    // Pass a monotonic timestamp. Passing "true" uses the sender's wall clock.
                     if (behind) c.releaseOutputBuffer(idx, false);
-                    else c.releaseOutputBuffer(idx, System.nanoTime());
+                    else {
+                        c.releaseOutputBuffer(idx, Math.max(now, target));
+                        lastRendered = now;
+                    }
                     if (!behind && !firstFrame) {
                         firstFrame = true;
                         Listener fl = listener;
                         if (fl != null) fl.onFirstFrame();
                     }
-                    stat(pts);
+                    stat(pts, behind ? 0 : Math.max(0, target - now) / 1000);
                     TileLayer tl = tiles;
                     if (tl != null) tl.videoShown(pts);
                 }
@@ -668,10 +703,10 @@ final class Receiver {
     static long wallUs() { return System.currentTimeMillis() * 1000L; }
 
     /** Every second, tell the Mac how long frames took from capture to screen (and inside the decoder). */
-    private void stat(long pts) {
+    private void stat(long pts, long pendingUs) {
         long now = wallUs();
         Long q = queuedAt.remove(pts);
-        long e2e = now - pts;
+        long e2e = now - pts + pendingUs;
         statCount++;
         statE2E += e2e;
         if (e2e > statMax) statMax = e2e;
@@ -701,6 +736,8 @@ final class Receiver {
         }
         queuedAt.clear();
         repeats.clear();
+        // A new decoder can belong to a different sender with a different wall clock.
+        statCount = statE2E = statDecode = statMax = statSince = 0;
     }
 
     private void onAudioConfig(byte[] b, int len) {

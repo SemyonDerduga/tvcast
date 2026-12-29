@@ -122,6 +122,10 @@ adb install tvcast-tv.apk
 
 Open **Трансляция** once. From then on it starts with the TV and listens in the background.
 
+**Receiver 2.3.2 built from source** supports both 32-bit and 64-bit ARM. Press **OK** while waiting or casting to switch between minimum latency (default) and smooth video. Smooth video allows up to 90 ms of extra presentation time to absorb Wi-Fi jitter. The choice survives a restart. Choose minimum latency for interactive work.
+
+The Xiaomi TV Stick 4K (MiTV-AYFR0, Android TV 11) needed “Display over other apps” to bring a cast to the foreground automatically. If sound starts while Home stays visible, open the receiver manually or enable this permission in Settings. The ADB equivalent is `adb shell appops set net.tvcast.receiver SYSTEM_ALERT_WINDOW allow`. Use `default` instead of `allow` to reset it. Only enable this on a trusted network. This firmware denies apps access to `/dev/uinput`, so the phone mouse is unavailable.
+
 For the phone remote, optionally grant these permissions over ADB. Without them the remote still works, but as a plain mouse: no frame under the pointer, no first-click opening on the home screen, no edge scrolling:
 
 ```bash
@@ -176,7 +180,10 @@ It controls the TV itself (its apps, menus and players), with or without a cast 
 
 ```bash
 tvcast-cli [--extend] [--hevc] [--no-audio] [--fps 30|60] [--mbps N] [--host IP]
+tvcast-cli --test-pattern --host 192.168.1.50 --fps 60
 ```
+
+With `--host`, the client only connects to that TV. Use `--test-pattern` with its address to send 10 seconds of moving 1080p bars and silent PCM without capturing the Mac desktop or audio. Check for smooth movement and a clean return to the previous screen. Exit code 0 means the receiver answered a ping and returned multiple decoder reports, including one near the end. The reports measure decoding, not display refresh. Add `--hevc` to test HEVC.
 
 ## How it works
 

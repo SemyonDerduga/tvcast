@@ -22,9 +22,10 @@ final class Nudge {
     private boolean have;
 
     /** Reads the parameter sets (Annex-B SPS+PPS). Returns whether nudging is possible for this stream. */
-    boolean configure(byte[] annexB) {
+    boolean configure(byte[] annexB, boolean enabled) {
         ready = false;
         have = false;
+        if (!enabled) return false;
         try {
             boolean sps = false, pps = false;
             for (int[] n : nals(annexB, annexB.length)) {

@@ -1,11 +1,13 @@
 // tvcast-cli: the same engine as the menu bar app, for the terminal and for testing.
-//   tvcast-cli [--extend] [--hevc] [--no-audio] [--fps 30|60] [--mbps N] [--host IP]
+//   tvcast-cli [--test-pattern | --extend] [--hevc] [--no-audio] [--fps 30|60] [--mbps N] [--host IP]
 import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let args = CommandLine.arguments
 var settings = StreamSettings()
 var mode = Session.Mode.mirror
+var host: String?
+var testPattern = false
 var i = 1
 while i < args.count {
     func next() -> String { i += 1; return i < args.count ? args[i] : "" }
@@ -16,15 +18,26 @@ while i < args.count {
     case "--no-audio": settings.audio = false
     case "--fps": settings.fps = Int(next()) ?? 60
     case "--mbps": settings.mbps = Double(next()) ?? 12
-    case "--host": UserDefaults.standard.set(next(), forKey: "tvcast.lastHost")
-    default: print("tvcast-cli [--extend] [--hevc] [--no-audio] [--fps N] [--mbps N] [--host IP]"); exit(0)
+    case "--test-pattern": testPattern = true
+    case "--host":
+        let value = next()
+        guard !value.isEmpty, !value.hasPrefix("-") else { print("--host requires an address"); exit(2) }
+        host = value
+    default: print("tvcast-cli [--test-pattern | --extend] [--hevc] [--no-audio] [--fps N] [--mbps N] [--host IP]"); exit(0)
     }
     i += 1
 }
 
-let session = Session()     // after the arguments: it reads the saved host
+if testPattern {
+    guard let host, mode == .mirror, !settings.tiles, [30, 60].contains(settings.fps) else {
+        print("tvcast-cli --test-pattern --host IP [--fps 30|60] [--hevc] [--no-audio]")
+        exit(2)
+    }
+    exit(runPattern(host: host, settings: settings))
+}
+
+let session = Session(host: host)
 session.settings = settings
-SoundRouting.recoverIfNeeded()
 session.onState = { s in
     print("\nсостояние: \(s)")
     if case .failed = s { exit(1) }

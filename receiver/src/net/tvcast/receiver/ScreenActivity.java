@@ -69,6 +69,9 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         video = new SurfaceView(this);
+        // Some TV video planes retain the last picture even under an opaque idle view.
+        // Only keep a Surface while a sender is connected.
+        video.setVisibility(View.INVISIBLE);
         // One size for good: the picture is only scaled when its shape changes. Resizing the surface
         // while the decoder draws into it (a phone being turned) sometimes left Android 9 with the
         // new position and the old size: a tiny picture, or none.
@@ -113,6 +116,18 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
 
     @Override protected void onResume() { super.onResume(); resumed = true; hideSystemUi(); if (!streaming) { ambient.start(); glyph.start(); } }
     @Override protected void onPause() { super.onPause(); resumed = false; ambient.stop(); glyph.stop(); }
+
+    @Override public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_CENTER || keyCode == android.view.KeyEvent.KEYCODE_ENTER) {
+            if (event.getRepeatCount() == 0) {
+                Receiver.get(this).toggleSmooth();
+                showToast(playbackMode());
+                if (!streaming) onStatus("");
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
 
     @Override
     protected void onDestroy() {
@@ -306,9 +321,21 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
 
     // ---------- receiver callbacks ----------
 
+    private String playbackMode() {
+        return Receiver.get(this).smoothVideo() ? "Плавное видео" : "Минимальная задержка";
+    }
+
     @Override
     public void onStatus(String text) {
-        runOnUiThread(() -> status.setText("Готов к приёму · " + Receiver.get(this).tvName() + " · " + ip()));
+        runOnUiThread(() -> {
+            if (streaming) {
+                // Keep the peer's name while connecting, and surface decoder errors on the idle screen.
+                if (!text.isEmpty()) status.setText(text);
+                return;
+            }
+            status.setText("Готов к приёму · " + Receiver.get(this).tvName() + " · " + ip()
+                    + "   |   ОК · " + playbackMode());
+        });
     }
 
     @Override
@@ -344,14 +371,16 @@ public class ScreenActivity extends Activity implements Receiver.Listener, Surfa
     public void onStreaming(boolean on) {
         runOnUiThread(() -> {
             streaming = on;
+            video.setVisibility(on ? View.VISIBLE : View.INVISIBLE);
             hideSystemUi();
             if (on) return;
             glyph.setConnecting(false);
             onStatus("");
             idle.setVisibility(View.VISIBLE);
             idle.animate().cancel();
-            if (idle.getAlpha() < 1f) { idle.setScaleX(0.94f); idle.setScaleY(0.94f); }
-            idle.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(560).setInterpolator(OUT).withLayer().start();
+            idle.setScaleX(1f);
+            idle.setScaleY(1f);
+            idle.setAlpha(1f);
             if (resumed) ambient.start();
             if (auto) {
                 // The Mac stopped: return to whatever the TV was showing before.

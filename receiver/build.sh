@@ -21,12 +21,18 @@ javac --release 8 -nowarn -cp "$JAR" \
 
 (cd "$OUT" && zip -q -j unsigned.apk classes.dex)
 
-# The phone-as-a-mouse device (uinput needs ioctl, so a few lines of C). The TV is 32-bit ARM.
+# Include both 32-bit TV firmware and devices that only accept arm64 packages.
 NDK="$(ls -d "$SDK"/ndk/* | sort -V | tail -1)"
-CC="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/armv7a-linux-androideabi27-clang | head -1)"
-mkdir -p "$OUT/lib/armeabi-v7a"
-"$CC" -shared -fPIC -O2 -Wall -o "$OUT/lib/armeabi-v7a/libvmouse.so" jni/vmouse.c
-(cd "$OUT" && zip -q unsigned.apk lib/armeabi-v7a/libvmouse.so)
+for abi in armeabi-v7a arm64-v8a; do
+  case "$abi" in
+    armeabi-v7a) target=armv7a-linux-androideabi ;;
+    arm64-v8a) target=aarch64-linux-android ;;
+  esac
+  mkdir -p "$OUT/lib/$abi"
+  "$NDK"/toolchains/llvm/prebuilt/*/bin/"${target}27-clang" -shared -fPIC -O2 -Wall \
+    -Wl,-z,max-page-size=16384 -o "$OUT/lib/$abi/libvmouse.so" jni/vmouse.c
+done
+(cd "$OUT" && zip -q unsigned.apk lib/*/libvmouse.so)
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android \
   --key-pass pass:android --ks-key-alias androiddebugkey --out tvcast-receiver.apk "$OUT/aligned.apk"
