@@ -68,40 +68,42 @@ struct TVInfo: Equatable {
 }
 
 enum TVDiscovery {
-    /// Browses Bonjour for the receiver and resolves it to an IPv4 address.
-    static func find(timeout: TimeInterval) -> TVInfo? {
-        let sem = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var found: TVInfo?
-        var resolving: [NWConnection] = []
+    /// Collect all receivers in the discovery window. Never choose by response order.
+    static func findAll(timeout: TimeInterval) -> [TVInfo] {
+        let queue = DispatchQueue(label: "tvcast.discovery")
+        var found: [String: TVInfo] = [:]
+        var resolving: [NWEndpoint: NWConnection] = [:]
+        var finished = false
         let browser = NWBrowser(for: .bonjour(type: "_tvcast._tcp", domain: nil), using: .tcp)
         browser.browseResultsChangedHandler = { results, _ in
+            guard !finished else { return }
             for r in results {
-                guard case let .service(name, _, _, _) = r.endpoint else { continue }
+                guard case let .service(name, _, _, _) = r.endpoint, resolving[r.endpoint] == nil else { continue }
                 // UDP: resolves the address without sending anything. A TCP connection would count as a
                 // new sender on the TV: it would wake up and drop whoever is casting right now.
                 let params = NWParameters.udp
                 (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
                 let conn = NWConnection(to: r.endpoint, using: params)
-                lock.lock(); resolving.append(conn); lock.unlock()
+                resolving[r.endpoint] = conn
                 conn.stateUpdateHandler = { [weak conn] st in
-                    if case .ready = st, let conn, case let .hostPort(host, _)? = conn.currentPath?.remoteEndpoint {
+                    if !finished, case .ready = st, let conn, case let .hostPort(host, _)? = conn.currentPath?.remoteEndpoint {
                         var h = "\(host)"
                         if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
-                        lock.lock()
-                        if found == nil { found = TVInfo(name: name, host: h); sem.signal() }
-                        lock.unlock()
+                        if IPv4Address(h) != nil { found[h] = TVInfo(name: name, host: h) }
                     }
                 }
-                conn.start(queue: .global())
+                conn.start(queue: queue)
             }
         }
-        browser.start(queue: .global())
-        _ = sem.wait(timeout: .now() + timeout)
-        browser.cancel()
-        lock.lock(); resolving.forEach { $0.cancel() }; resolving = []; lock.unlock()
-        lock.lock(); defer { lock.unlock() }
-        return found
+        browser.start(queue: queue)
+        Thread.sleep(forTimeInterval: timeout)
+        return queue.sync {
+            finished = true
+            browser.cancel()
+            resolving.values.forEach { $0.cancel() }
+            resolving.removeAll()
+            return found.values.sorted { ($0.name, $0.host) < ($1.name, $1.host) }
+        }
     }
 }
 
@@ -1112,14 +1114,19 @@ final class Session {
     }
 
     /// Looks for the TV in the background (for the UI); does not connect.
-    func refreshTV(completion: @escaping (TVInfo?) -> Void) {
+    func refreshTV(completion: @escaping ([TVInfo]) -> Void) {
         DispatchQueue.global().async {
-            let found = TVDiscovery.find(timeout: 3)
+            let found = TVDiscovery.findAll(timeout: 2)
             DispatchQueue.main.async {
-                if let found { self.remember(found) }
+                if self.tv == nil, found.count == 1 { self.selectTV(found[0]) }
                 completion(found)
             }
         }
+    }
+
+    func selectTV(_ target: TVInfo) {
+        guard !running, explicitHost == nil else { return }
+        remember(target)
     }
 
     private func remember(_ t: TVInfo) {
@@ -1191,17 +1198,22 @@ final class Session {
             return
         }
         let cached = tv
-        let allowDiscovery = explicitHost == nil
         DispatchQueue.global(qos: .userInitiated).async {
-            var info = cached
-            var l = info.flatMap { Link(host: $0.host, timeout: 1.5) }
-            if l == nil, allowDiscovery, let found = TVDiscovery.find(timeout: 4) {
-                info = found
-                l = Link(host: found.host)
-            }
+            // A failed connection must never send a desktop to a different TV.
+            let found = cached == nil ? TVDiscovery.findAll(timeout: 3) : []
+            let info = cached ?? (found.count == 1 ? found.first : nil)
+            let l = info.flatMap { Link(host: $0.host, timeout: 2) }
             DispatchQueue.main.async {
                 guard self.running, gen == self.generation else { l?.close(); return }
+                if found.count > 1 {
+                    self.fail("Выберите телевизор или укажите --host")
+                    return
+                }
                 guard let l, let info else {
+                    if self.state == .connecting {
+                        self.fail(info == nil ? "Телевизор не найден" : "Нет связи с выбранным ТВ")
+                        return
+                    }
                     self.state = .reconnecting
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                         if self.running && gen == self.generation { self.connect(gen) }

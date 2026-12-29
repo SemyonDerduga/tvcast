@@ -147,6 +147,8 @@ The last one draws the frame that jumps straight to whatever is under the pointe
 3. Allow **Screen Recording** when macOS asks.
 4. **Sound on the TV** (optional): install the free [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) driver (`brew install blackhole-2ch`). Without it the picture works and sound stays on the Mac.
 
+In Mac build 1.3, click the arrow next to the TV name before casting. Select a discovered receiver or enter the IPv4 address shown on its waiting screen. The Mac remembers the selection and will not switch to another TV if the receiver is unavailable. Stop casting to change the selection.
+
 ### 3. Phone
 
 Open **Трансляция** on the TV and scan its QR code with the phone, or download [`tvcast-phone.apk`](https://github.com/SemyonDerduga/tvcast/releases/latest/download/tvcast-phone.apk) yourself. Install it, tap **Показать** (Show) and confirm the system screen-sharing prompt. For one-tap casting, add the **На телевизор** tile to Quick Settings.

@@ -1,5 +1,6 @@
 // TVCast menu bar app: one click to mirror the Mac or to use the TV as a separate display.
 import AppKit
+import Network
 import ServiceManagement
 import SwiftUI
 
@@ -11,6 +12,7 @@ final class Model: ObservableObject {
     @Published var mode: Session.Mode?
     @Published var stats: Session.Stats?
     @Published var tv: TVInfo?
+    @Published var receivers: [TVInfo] = []
     @Published var searching = false
     @Published var needsPermission = false
     @Published var audioToTV: Bool {
@@ -83,7 +85,7 @@ final class Model: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.searching = false
-                if let found { self.tv = found }
+                self.receivers = found
             }
         }
     }
@@ -111,7 +113,8 @@ final class Model: ObservableObject {
         case .streaming: return mode == .extend ? "Отдельный дисплей" : "Повтор экрана"
         case .idle:
             if searching && tv == nil { return "Ищу в сети…" }
-            return tv == nil ? "Откройте «Трансляция» на телевизоре" : "Готов"
+            if tv == nil { return receivers.isEmpty ? "Откройте «Трансляцию» на ТВ" : "Выберите телевизор" }
+            return receivers.contains { $0.host == tv?.host } ? "В сети" : "Выбран вручную"
         }
     }
 
@@ -237,10 +240,13 @@ struct Spinner: View {
 
 struct Panel: View {
     @EnvironmentObject var m: Model
+    @State private var choosingTV = false
+    @State private var address = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            if choosingTV && !m.active { receiverList }
             HStack(spacing: 8) {
                 ModeTile(title: "Повтор\nэкрана", symbol: "rectangle.on.rectangle",
                          active: m.mode == .mirror, busy: m.mode == .mirror && m.state != .streaming) { m.toggle(.mirror) }
@@ -280,6 +286,43 @@ struct Panel: View {
         .animation(.panel, value: m.needsPermission)
         .animation(.panel, value: m.state)
         .animation(.panel, value: m.tv?.name)
+        .onChange(of: m.active) { _, active in if active { choosingTV = false } }
+    }
+
+    private func choose(_ tv: TVInfo) {
+        m.session.selectTV(tv)
+        address = ""
+        choosingTV = false
+    }
+
+    private var receiverList: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(m.receivers, id: \.host) { item in
+                Button { choose(item) } label: {
+                    HStack {
+                        Image(systemName: item.host == m.tv?.host ? "checkmark.circle.fill" : "tv")
+                        Text(item.name).lineLimit(1)
+                        Spacer()
+                        Text(item.host).foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            let ip = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            HStack {
+                TextField("IPv4-адрес телевизора", text: $address)
+                    .onSubmit { if IPv4Address(ip) != nil { chooseAddress(ip) } }
+                Button("Выбрать") { chooseAddress(ip) }.disabled(IPv4Address(ip) == nil)
+            }
+            Button("Обновить список") { m.refresh() }
+                .buttonStyle(.link).disabled(m.searching)
+        }
+        .font(.system(size: 12))
+    }
+
+    private func chooseAddress(_ ip: String) {
+        choose(m.receivers.first { $0.host == ip } ?? TVInfo(name: ip, host: ip))
     }
 
     /// The rings play for a moment when a cast starts. Running for its whole length they would keep
@@ -307,12 +350,12 @@ struct Panel: View {
                 ringing = false
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("Телевизор").font(.system(size: 13, weight: .semibold))
+                Text(m.tv?.name ?? "Телевизор").font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 HStack(spacing: 5) {
                     Circle().fill(dotColor).frame(width: 6, height: 6)
                         .scaleEffect(m.state == .streaming ? 1.15 : 1)
                         .animation(.press, value: m.state)
-                    let line = m.tv.map { m.state == .idle && m.statusText == "Готов" ? "Готов · \($0.name)" : m.statusText } ?? m.statusText
+                    let line = m.tv.map { "\(m.statusText) · \($0.host)" } ?? m.statusText
                     Text(line)
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                         .id(line)
@@ -322,6 +365,18 @@ struct Panel: View {
             }
             Spacer(minLength: 0)
             if m.searching { ProgressView().controlSize(.small) }
+            if !m.active {
+                Button {
+                    choosingTV.toggle()
+                    if choosingTV { m.refresh() }
+                } label: {
+                    Image(systemName: choosingTV ? "chevron.up.circle.fill" : "chevron.down.circle")
+                        .font(.system(size: 18))
+                }
+                .buttonStyle(.plain)
+                .help("Выбрать телевизор")
+                .accessibilityLabel("Выбрать телевизор")
+            }
         }
     }
 
